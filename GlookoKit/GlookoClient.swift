@@ -172,7 +172,7 @@ public final class GlookoClient: @unchecked Sendable {
     public static func errorDescription(_ error: Error) -> String {
         let transport = error as NSError
         if transport.domain == NSURLErrorDomain {
-            return "Network request failed (\(transport.domain), code \(transport.code))"
+            return String(format: LocalizedString("Network request failed (%1$@, code %2$ld)", comment: "Glooko error: a network request failed. The parameters are the error domain and code."), transport.domain, transport.code)
         }
         return redact(String(describing: error))
     }
@@ -222,17 +222,30 @@ public enum GlookoError: Error, CustomStringConvertible {
     case authenticationRequired(Int), credentialRejected(Int), requestRejected(String), entriesRefused(status: Int, detail: String)
     public var description: String {
         switch self {
-        case .signInFailed(let f): return "Sign-in failed:\n  " + f.joined(separator: "\n  ")
-        case .twoFactorRequired: return "Account requires two-step verification (not supported yet)"
-        case .notSignedIn: return "Sign in to Glooko again"
+        case .signInFailed(let f): return LocalizedString("Sign-in failed:", comment: "Glooko error: heading before the reasons sign-in failed") + "\n  " + f.joined(separator: "\n  ")
+        case .twoFactorRequired: return LocalizedString("This Glooko account uses two-step verification, which Loop can't use yet.", comment: "Glooko error: the account needs two-step verification")
+        case .notSignedIn: return LocalizedString("Sign in to Glooko again.", comment: "Glooko error: the user must sign in again")
         case .badURL(let p): return "Bad URL path \(p)"
         case .invalidResource: return "Invalid Glooko resource name"
-        case .invalidResponse: return "Glooko returned an unexpected response"
-        case .authenticationRequired: return "The Glooko session has expired; sign in again"
+        case .invalidResponse: return LocalizedString("Glooko sent an unexpected response.", comment: "Glooko error: Glooko's reply couldn't be read")
+        case .authenticationRequired: return LocalizedString("The Glooko session has expired. Sign in again.", comment: "Glooko error: the session expired")
         case .credentialRejected(let status):
-            return "Glooko rejected sign-in or restricted this account (HTTP \(status)). Check the account and password, then sign in again."
+            return String(format: LocalizedString("Glooko refused the sign-in or restricted this account (HTTP %ld). Check the email and password, then sign in again.", comment: "Glooko error: sign-in refused. The parameter is the HTTP status code."), status)
         case .requestRejected(let reason): return reason
-        case .entriesRefused(let status, let detail): return "Glooko rejected the insulin entries (HTTP \(status)): \(detail)"
+        case .entriesRefused(let status, let detail): return String(format: LocalizedString("Glooko refused the insulin entries (HTTP %1$ld): %2$@", comment: "Glooko error: insulin refused. The parameters are the HTTP status code and Glooko's reason."), status, detail)
         }
+    }
+}
+
+/// User-facing text, looked up in this framework's strings. Diagnostic logs stay in English for support.
+private class FrameworkBundle {
+    static let main = Bundle(for: FrameworkBundle.self)
+}
+
+func LocalizedString(_ key: String, tableName: String? = nil, value: String? = nil, comment: String) -> String {
+    if let value {
+        return NSLocalizedString(key, tableName: tableName, bundle: FrameworkBundle.main, value: value, comment: comment)
+    } else {
+        return NSLocalizedString(key, tableName: tableName, bundle: FrameworkBundle.main, comment: comment)
     }
 }

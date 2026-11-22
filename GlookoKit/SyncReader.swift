@@ -118,7 +118,7 @@ public struct WallClock {
         let offset = Int((delta / 60).rounded()) * 60
         guard abs(delta - Double(offset)) < 1.01, abs(offset) <= 18 * 3600,
               TimeZone(secondsFromGMT: offset) != nil else {
-            throw GlookoError.requestRejected("An older entry's original reporting clock could not be recovered; its timestamp was left unchanged")
+            throw GlookoError.requestRejected(LocalizedString("An older entry's original time zone couldn't be found, so its time was left unchanged.", comment: "Glooko error: an old entry's clock couldn't be recovered"))
         }
         return offset
     }
@@ -135,7 +135,7 @@ extension GlookoClient {
             if case .requestFailed(let status, _) = result.outcome, [301, 302, 303, 307, 308, 401, 403, 421].contains(status) {
                 throw GlookoError.authenticationRequired(status)
             }
-            throw GlookoError.requestRejected("Original reporting clocks could not be read from Glooko; no entries were changed")
+            throw GlookoError.requestRejected(LocalizedString("Couldn't read older entries' time zones from Glooko, so nothing was changed.", comment: "Glooko error: old entries' clocks couldn't be read"))
         }
         var offsets: [String: Int] = [:]
         for (guid, date) in dates {

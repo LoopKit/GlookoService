@@ -31,7 +31,7 @@ public struct TherapySettings: Codable, Equatable, Sendable {
               maximumBasal.isFinite, maximumBasal >= (basal.max() ?? 0), maximumBasal < 1000,
               minimumGlucoseMGDL.isFinite, minimumGlucoseMGDL > 0, minimumGlucoseMGDL < 65535,
               insulinActionMinutes > 0, insulinActionMinutes <= 1440 else {
-            throw GlookoError.requestRejected("Loop therapy settings are outside the supported ranges")
+            throw GlookoError.requestRejected(LocalizedString("Loop's therapy settings are outside the ranges Glooko accepts.", comment: "Glooko error: therapy settings out of range"))
         }
     }
 }

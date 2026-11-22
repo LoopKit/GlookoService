@@ -27,6 +27,8 @@ public final class GlookoService: Service {
         public var glucoseDetail: String?
         public var glucoseError: String?
         public var sourceReplayDetail: String?
+        /// Why pump insulin is quietly held, such as no pump set up yet. Not a problem, so it never alerts.
+        public var insulinWaiting: String?
         public var lastReportCheckedAt: Date?
         public var reportWarnings: [String] = []
         public var reportError: String?
@@ -55,6 +57,8 @@ public final class GlookoService: Service {
         public var isOnboarded: Bool
         public var status: Status
         public var summary: Summary
+        /// Streams that have been waiting for over an hour. Shown in the status screen, never alerted.
+        public var delays: [GlookoSyncHealth.Stream: GlookoSyncHealth.Delay] = [:]
     }
 
     private let queue = DispatchQueue(label: "com.loopkit.GlookoService")
@@ -76,8 +80,6 @@ public final class GlookoService: Service {
     /// Loop's next source change. Every changed batch is followed by an empty drain callback.
     private var doseQueryDrained = false
     private var settingsQueryDrained = false
-    /// Process-local. Only a continuous wait is a paused stream.
-    private var sourceStreamsWaitingSince: Date? = Date()
     private var deleted = false
     private var lifecycle = UUID()
     private var signInRequest: UUID?
@@ -118,14 +120,12 @@ public final class GlookoService: Service {
     private var insulinEnabled = false
     private var allowCellular = false
     private var sourceReplayRequired = false
-    private var alertThreshold: TimeInterval = 3600
     private var syncHealth = GlookoSyncHealth()
     private var authenticationTask: Task<GlookoClient, Error>?
     private var authenticationID: UUID?
     private var lastAutomaticAuthentication: Date?
     private var healthTask: Task<Void, Never>?
     private var healthTaskID: UUID?
-    private var connectedAt = Date()
     private var diagnosticState = GlookoDiagnostics()
     private var diagnosticStorageError: String?
     private var diagnosticPersistenceAvailable = true
@@ -161,8 +161,6 @@ public final class GlookoService: Service {
         credentialProtectionMigrated = rawState["credentialProtectionMigrated"] as? Bool ?? false
         insulinEnabled = rawState["insulinEnabled"] as? Bool ?? onboarded
         allowCellular = rawState["allowCellular"] as? Bool ?? onboarded
-        alertThreshold = max(900, rawState["alertThreshold"] as? TimeInterval ?? 3600)
-        connectedAt = rawState["connectedAt"] as? Date ?? Date()
         lastAutomaticAuthentication = rawState["lastAutomaticAuthentication"] as? Date
         if let data = rawState["syncHealth"] as? Data, let stored = try? JSONDecoder().decode(GlookoSyncHealth.self, from: data) { syncHealth = stored }
         if (rawState["accountVerificationVersion"] as? Int ?? 0) < 1,
@@ -195,7 +193,7 @@ public final class GlookoService: Service {
         }
         if let data = rawState["reportingContexts"] as? Data {
             do { contexts = try JSONDecoder().decode([ReportingContext].self, from: data) }
-            catch { currentStatus.lastError = "Could not restore pump settings. Waiting for a fresh settings snapshot." }
+            catch { currentStatus.lastError = LocalizedString("Couldn't restore pump settings. Waiting for Loop to share them again.", comment: "Glooko error: saved pump settings couldn't be read") }
         }
         if onboarded {
             do {
@@ -203,7 +201,7 @@ public final class GlookoService: Service {
                 if accountID == nil { accountID = history?.ownerID }
                 if let data = history?.reportingContextData { contexts = try JSONDecoder().decode([ReportingContext].self, from: data) }
             }
-            catch { storageError = "Could not restore pump history: \(GlookoClient.errorDescription(error))"; currentStatus.lastError = storageError }
+            catch { storageError = String(format: LocalizedString("Couldn't restore pump history: %@", comment: "Glooko error: saved pump history couldn't be read. The parameter is the error."), GlookoClient.errorDescription(error)); currentStatus.lastError = storageError }
         }
         if let accountID { restoreCarbs(accountID) }
         if let accountID { restoreDiagnostics(accountID); removeRetiredGlucoseData(accountID) }
@@ -211,10 +209,9 @@ public final class GlookoService: Service {
         // State from before these flags were stored drained its settings if it kept a context.
         doseQueryDrained = rawState["doseQueryDrained"] as? Bool ?? !contexts.isEmpty
         settingsQueryDrained = rawState["settingsQueryDrained"] as? Bool ?? !contexts.isEmpty
-        if doseQueryDrained && settingsQueryDrained { sourceStreamsWaitingSince = nil }
         sourceReplayRequired = onboarded && carbIdentityVersion < 1
         if sourceReplayRequired {
-            currentStatus.sourceReplayDetail = "Legacy carb ownership needs source replay. Remove and re-add this service, keeping local history, so Loop can supply its available cache."
+            currentStatus.sourceReplayDetail = LocalizedString("Carbs saved before an earlier update may not reach Glooko. To send them, delete the Glooko service, choose Delete and keep local history, then add Glooko again.", comment: "Glooko warning: old carbs need the service re-adding")
         }
         let service = accountID.map { Self.sessionService($0) } ?? Self.legacySessionService
         let cookie = (try? credentials.get(service)) ??
@@ -227,18 +224,32 @@ public final class GlookoService: Service {
 
     public var email: String? { queue.sync { storedEmail } }
     public var isOnboarded: Bool { queue.sync { onboarded } }
-    public var status: Status { queue.sync { currentStatus } }
+    public var status: Status { queue.sync { statusNow } }
+    /// Called on the state queue. The insulin hold is worked out from current state, so it is right straight after a relaunch.
+    private var statusNow: Status {
+        var status = currentStatus
+        if !insulinEnabled { status.insulinWaiting = nil }
+        else if !(doseQueryDrained && settingsQueryDrained) { status.insulinWaiting = Self.waitingForLoopHistory }
+        else if contexts.isEmpty { status.insulinWaiting = Self.waitingForPumpSettings }
+        else { status.insulinWaiting = contexts.last?.isRealPump == true ? nil : Self.waitingForPump }
+        return status
+    }
     public var summary: Summary { snapshot.summary }
     public var snapshot: Snapshot {
         queue.sync {
-            Snapshot(email: storedEmail, isOnboarded: onboarded, status: currentStatus,
+            let now = Date()
+            let delays = Dictionary(uniqueKeysWithValues: GlookoSyncHealth.Stream.allCases.compactMap { stream in
+                syncHealth.delay(stream, now: now).map { (stream, $0) }
+            })
+            return Snapshot(email: storedEmail, isOnboarded: onboarded, status: statusNow,
                      summary: Summary(serial: 0, historyStart: insulin?.reportingStart ?? history?.historyStart,
                                       records: insulin?.confirmedEntries.count ?? 0,
                                       pendingDoses: insulin?.due.count ?? 0,
                                       committedThrough: insulin?.basalHorizon(now: Date()), lateDoses: 0, conflictCount: 0,
                                       hasUnuploadedRecords: insulin?.due.isEmpty == false,
                                       sourceName: contexts.last?.sourceName, pumpUploadName: nil, canStartNewPeriod: false,
-                                      pendingCarbs: carbs?.due.count ?? 0, pendingGlucose: glucose?.due.count ?? 0, correctedBasalIntervals: 0))
+                                      pendingCarbs: carbs?.due.count ?? 0, pendingGlucose: glucose?.due.count ?? 0, correctedBasalIntervals: 0),
+                     delays: delays)
         }
     }
 
@@ -252,8 +263,8 @@ public final class GlookoService: Service {
             value["lastGlucoseConfirmedAt"] = currentStatus.lastGlucoseConfirmedAt
             value["glucoseThrough"] = currentStatus.glucoseThrough
             value["allowCellular"] = allowCellular
-            value["sourceReplayRequired"] = sourceReplayRequired; value["alertThreshold"] = alertThreshold
-            value["connectedAt"] = connectedAt; value["lastAutomaticAuthentication"] = lastAutomaticAuthentication
+            value["sourceReplayRequired"] = sourceReplayRequired
+            value["lastAutomaticAuthentication"] = lastAutomaticAuthentication
             value["syncHealth"] = try? JSONEncoder().encode(syncHealth)
             value["accountVerificationVersion"] = 1
             value["email"] = storedEmail; value["accountID"] = accountID
@@ -336,7 +347,7 @@ public final class GlookoService: Service {
     /// Disconnect keeps local history for reconnection. The UI offers a separate explicit erase action.
     public func completeDelete() {
         do { try removeService(eraseLocalData: false) }
-        catch { queue.sync { currentStatus.lastError = "Service removal failed: \(GlookoClient.errorDescription(error))" }; changed() }
+        catch { queue.sync { currentStatus.lastError = String(format: LocalizedString("Couldn't remove the Glooko service: %@", comment: "Glooko error: removing the service failed. The parameter is the error."), GlookoClient.errorDescription(error)) }; changed() }
     }
 
     public func removeService(eraseLocalData: Bool) throws {
@@ -357,7 +368,7 @@ public final class GlookoService: Service {
         if eraseLocalData { try repository.eraseAllLocalData() }
         if let issuer = serviceDelegate {
             Task { @MainActor in
-                for id in GlookoSyncHealth.allNoticeIDs.union(["diagnostic-test"]) {
+                for id in GlookoSyncHealth.allNoticeIDs.union([Self.testAlertID]) {
                     await issuer.retractAlert(identifier: .init(managerIdentifier: Self.pluginIdentifier, alertIdentifier: id))
                 }
             }
@@ -393,12 +404,11 @@ public final class GlookoService: Service {
         public var insulinEnabled: Bool
         public var glucoseEnabled: Bool
         public var allowCellular: Bool
-        public var alertThreshold: TimeInterval
         public var authenticationRequired: String?
     }
     public var options: Options {
         queue.sync { .init(rememberPassword: rememberPassword, insulinEnabled: insulinEnabled, glucoseEnabled: glucoseEnabled,
-            allowCellular: allowCellular, alertThreshold: alertThreshold,
+            allowCellular: allowCellular,
             authenticationRequired: syncHealth.authenticationRequired) }
     }
     public func configureUploads(insulin: Bool, cellular: Bool, glucose: Bool? = nil) {
@@ -419,10 +429,6 @@ public final class GlookoService: Service {
             if ownsLegacyCredentials { try credentials.remove(Self.legacyPasswordService) }
             rememberPassword = false
         }
-        changed()
-    }
-    public func setAlertThreshold(_ seconds: TimeInterval) {
-        queue.sync { alertThreshold = min(86400, max(900, seconds)) }
         changed()
     }
     private func makeClient(cookie: String? = nil, cellular: Bool) -> GlookoClient {
@@ -461,9 +467,9 @@ public final class GlookoService: Service {
             var reason: String?
             switch error {
             case GlookoError.credentialRejected: reason = GlookoClient.errorDescription(error)
-            case GlookoError.twoFactorRequired: reason = "Glooko now requires an authentication method this session cannot use."
-            case ServiceError.signInRequired: reason = "The Glooko session is no longer authorised and automatic password recovery is unavailable."
-            case HistoryRepository.Failure.accountMismatch: reason = "Glooko no longer confirms this account's identity. It may be restricted, closed or signed into another account."
+            case GlookoError.twoFactorRequired: reason = LocalizedString("Glooko now asks for a sign-in method Loop can't use.", comment: "Glooko sign-in reason: an unsupported sign-in method is required")
+            case ServiceError.signInRequired: reason = LocalizedString("The Glooko session has ended, and there's no saved password to sign in again automatically.", comment: "Glooko sign-in reason: the session ended without a saved password")
+            case HistoryRepository.Failure.accountMismatch: reason = LocalizedString("Glooko no longer confirms this account. It may be restricted or closed, or another account may be signed in.", comment: "Glooko sign-in reason: the account couldn't be confirmed")
             default: break
             }
             if let reason {
@@ -490,7 +496,7 @@ public final class GlookoService: Service {
             try queue.sync {
                 guard rememberPassword else { throw ServiceError.signInRequired }
                 if let last = lastAutomaticAuthentication, Date().timeIntervalSince(last) < 300 {
-                    throw ServiceError.blocked("Automatic sign-in is cooling down after a recent attempt. Try Sign in again to update the account.")
+                    throw ServiceError.blocked(LocalizedString("Loop tried to sign in again a few minutes ago and is waiting before the next try. Tap Sign in to try now.", comment: "Glooko error: automatic sign-in is waiting"))
                 }
                 lastAutomaticAuthentication = Date()
             }
@@ -510,7 +516,7 @@ public final class GlookoService: Service {
         try queue.sync {
             guard lifecycle == generation, !deleted else { throw CancellationError() }
             if accountID == nil || ownsLegacyCredentials {
-                guard storageError == nil, history != nil else { throw ServiceError.blocked(storageError ?? "History is unavailable") }
+                guard storageError == nil, history != nil else { throw ServiceError.blocked(storageError ?? LocalizedString("Pump history is unavailable", comment: "Glooko error: saved pump history isn't loaded")) }
                 let migrated = try repository.bind(verified, legacyEmail: storedEmail)
                 if (try? credentials.get(Self.passwordService(verified.id))) == nil,
                    let password = try? credentials.get(Self.legacyPasswordService) {
@@ -606,7 +612,7 @@ public final class GlookoService: Service {
                     guard lifecycle == generation, !deleted else { throw CancellationError() }
                     // Authentication is an await boundary: include every source change received during it.
                     try reconcileInsulin()
-                    guard var outbox = insulin else { throw ServiceError.blocked(insulinStorageError ?? "Insulin storage is unavailable") }
+                    guard var outbox = insulin else { throw ServiceError.blocked(insulinStorageError ?? LocalizedString("Loop's record of insulin sent to Glooko is unavailable", comment: "Glooko error: saved insulin uploads aren't loaded")) }
                     let now = Date()
                     let due = Array(outbox.due.filter { (insulinHeld[$0.guid] ?? .distantPast) <= now }.prefix(batchLimit))
                     guard !due.isEmpty else { return nil }
@@ -664,13 +670,15 @@ public final class GlookoService: Service {
                         currentStatus.lastConfirmedAt = Date()
                         currentStatus.uploadedThrough = outbox.confirmedEntries.filter { $0.kind == .basal }.map(InsulinOutbox.hourEnd).max()
                     }
-                    currentStatus.lastError = result.confirmed.count == due.count ? insulinRefusalMessage : "Glooko has not yet confirmed every insulin entry; they will be sent again"
+                    currentStatus.lastError = result.confirmed.count == due.count ? insulinRefusalMessage : LocalizedString("Glooko hasn't confirmed every insulin entry yet. Loop will send them again.", comment: "Glooko status: some insulin entries weren't confirmed")
                     return result.confirmed.count == due.count || !result.heldDeleted.isEmpty
                 }
                 changed()
                 if !progressed { return }
             }
         } catch is CancellationError { }
+        // A normal hold, shown by the status screen. Not an error.
+        catch ServiceError.waiting { }
         catch {
             queue.sync { if lifecycle == generation && !deleted { currentStatus.lastError = GlookoClient.errorDescription(error); recordDiagnostic("insulin error", GlookoClient.errorDescription(error)) } }
         }
@@ -680,18 +688,17 @@ public final class GlookoService: Service {
     private var insulinRefusalMessage: String? {
         let count = insulin?.due.filter { insulinHeld[$0.guid] != nil }.count ?? 0
         if count == 0 { return nil }
-        return (count == 1 ? "Glooko refused 1 insulin entry. It's" : "Glooko refused \(count) insulin entries. They're") + " kept and tried again every hour, and the rest keep sending."
+        return count == 1 ? LocalizedString("Glooko refused 1 insulin entry. It's kept and tried again every hour, and the rest keep sending.", comment: "Glooko status: one insulin entry was refused")
+            : String(format: LocalizedString("Glooko refused %ld insulin entries. They're kept and tried again every hour, and the rest keep sending.", comment: "Glooko status: several insulin entries were refused. The parameter is the number."), count)
     }
 
     /// Called on the state queue. Simulator and unknown pump sources are dropped. A logged dose doesn't depend on a pump.
     private func reconcileInsulin() throws {
         guard let accountID else { throw ServiceError.signInRequired }
         if insulin == nil { restoreInsulin(accountID) }
-        guard var outbox = insulin else { throw ServiceError.blocked(insulinStorageError ?? "Insulin storage is unavailable") }
-        let waitingForSource = "Waiting for Loop to finish reading source history and settings"
-        guard doseQueryDrained, settingsQueryDrained else { throw ServiceError.blocked(waitingForSource) }
-        if currentStatus.lastError == waitingForSource { currentStatus.lastError = nil }
-        guard !contexts.isEmpty else { throw ServiceError.blocked("Waiting for Loop's pump settings") }
+        guard var outbox = insulin else { throw ServiceError.blocked(insulinStorageError ?? LocalizedString("Loop's record of insulin sent to Glooko is unavailable", comment: "Glooko error: saved insulin uploads aren't loaded")) }
+        guard doseQueryDrained, settingsQueryDrained else { throw ServiceError.waiting(Self.waitingForLoopHistory) }
+        guard !contexts.isEmpty else { throw ServiceError.waiting(Self.waitingForPumpSettings) }
         let captured = contexts
         let before = outbox.doses.count
         outbox.retainDoses { dose in
@@ -704,10 +711,13 @@ public final class GlookoService: Service {
         outbox.refresh(now: Date(), insulinName: reportedInsulinName(for:), utcOffset: { reportingOffset(for: $0, insulin: true) }, accountKey: GlookoAccount(id: accountID, email: "").storageKey)
         outbox.prune(now: Date(), utcOffset: { reportingOffset(for: $0, insulin: true) })
         if outbox != insulin { try saveInsulin(outbox) }
-        guard contexts.last?.isRealPump == true || outbox.due.isEmpty == false else {
-            throw ServiceError.blocked("Uploads are paused while a real pump source is unavailable")
-        }
+        // Between pumps, before one is set up, or on a simulator, there is no pump insulin to send. It is held quietly
+        // (see statusNow); doses logged in Loop still go.
     }
+
+    public static var waitingForLoopHistory: String { LocalizedString("Waiting for Loop to load its insulin history. This usually takes a few minutes after Loop starts.", comment: "Glooko status: insulin waits for Loop's history") }
+    public static var waitingForPumpSettings: String { LocalizedString("Waiting for a pump to be set up in Loop.", comment: "Glooko status: insulin waits for pump settings") }
+    public static var waitingForPump: String { LocalizedString("Loop isn't using a real pump, so there's no pump insulin to send. Doses you log in Loop are still sent.", comment: "Glooko status: no real pump, so pump insulin is held") }
 
     /// An original dose wins. A settings fallback must cover its own delivery time without a drug change.
     private func reportedInsulinName(for dose: SourceDose) -> String? {
@@ -777,7 +787,7 @@ public final class GlookoService: Service {
             insulinStorageError = nil
         } catch {
             insulin = nil
-            insulinStorageError = "Could not restore insulin uploads: \(GlookoClient.errorDescription(error))"
+            insulinStorageError = String(format: LocalizedString("Couldn't restore insulin uploads: %@", comment: "Glooko error: saved insulin uploads couldn't be read. The parameter is the error."), GlookoClient.errorDescription(error))
             currentStatus.lastError = insulinStorageError
         }
     }
@@ -838,7 +848,7 @@ public final class GlookoService: Service {
                 try check(generation)
                 let batch = try queue.sync { () throws -> ([SourceCarb], Set<String>, TimeZone)? in
                     guard lifecycle == generation, carbTaskID == id, !deleted else { throw CancellationError() }
-                    guard var outbox = carbs else { throw ServiceError.blocked(carbStorageError ?? "Carb storage is unavailable") }
+                    guard var outbox = carbs else { throw ServiceError.blocked(carbStorageError ?? LocalizedString("Loop's record of carbs sent to Glooko is unavailable", comment: "Glooko error: saved carb uploads aren't loaded")) }
                     let due = Array(outbox.due.prefix(100))
                     guard !due.isEmpty else { return nil }
                     outbox.markSubmitted(due)
@@ -857,7 +867,7 @@ public final class GlookoService: Service {
                 try check(generation)
                 let shouldContinue = try queue.sync { () throws -> Bool in
                     guard lifecycle == generation, carbTaskID == id, !deleted else { throw CancellationError() }
-                    guard var outbox = carbs else { throw ServiceError.blocked("Carb storage is unavailable") }
+                    guard var outbox = carbs else { throw ServiceError.blocked(LocalizedString("Loop's record of carbs sent to Glooko is unavailable", comment: "Glooko error: saved carb uploads aren't loaded")) }
                     for carb in result.confirmed { outbox.confirm(carb) }
                     try saveCarbs(outbox)
                     carbs = outbox; currentStatus.carbError = nil; currentStatus.carbDetail = result.detail
@@ -902,7 +912,7 @@ public final class GlookoService: Service {
             carbStorageError = nil; currentStatus.carbError = nil
         } catch {
             carbs = nil
-            carbStorageError = "Could not restore carb uploads: \(GlookoClient.errorDescription(error))"
+            carbStorageError = String(format: LocalizedString("Couldn't restore carb uploads: %@", comment: "Glooko error: saved carb uploads couldn't be read. The parameter is the error."), GlookoClient.errorDescription(error))
             currentStatus.carbError = carbStorageError
         }
     }
@@ -917,7 +927,7 @@ public final class GlookoService: Service {
     /// Remove only the retired uploader's own cache; Loop's glucose store is never touched.
     private func removeRetiredGlucoseData(_ accountID: String) {
         do { try repository.removeRetiredGlucoseData(accountID: accountID); retiredDataCleanupError = nil }
-        catch { retiredDataCleanupError = "Retired upload cache could not be removed: \(GlookoClient.errorDescription(error))" }
+        catch { retiredDataCleanupError = String(format: LocalizedString("Couldn't remove an old upload cache: %@", comment: "Glooko error: an old cache couldn't be deleted. The parameter is the error."), GlookoClient.errorDescription(error)) }
     }
 
     private func restoreGlucose(_ accountID: String) {
@@ -926,7 +936,7 @@ public final class GlookoService: Service {
                                                   required: glucoseStorageCreated)
             glucoseStorageError = nil; currentStatus.glucoseError = glucose.flatMap(glucoseRejectionMessage)
         } catch {
-            glucose = nil; glucoseStorageError = "Could not restore glucose uploads: \(GlookoClient.errorDescription(error))"
+            glucose = nil; glucoseStorageError = String(format: LocalizedString("Couldn't restore glucose uploads: %@", comment: "Glooko error: saved glucose uploads couldn't be read. The parameter is the error."), GlookoClient.errorDescription(error))
             currentStatus.glucoseError = glucoseStorageError
         }
     }
@@ -934,7 +944,8 @@ public final class GlookoService: Service {
     private func glucoseRejectionMessage(_ outbox: GlucoseOutbox) -> String? {
         let count = outbox.rejected.count
         if count == 0 { return nil }
-        return (count == 1 ? "Glooko rejected 1 reading. It's" : "Glooko rejected \(count) readings. They're") + " kept and tried again every hour, and newer readings keep sending."
+        return count == 1 ? LocalizedString("Glooko refused 1 reading. It's kept and tried again every hour, and newer readings keep sending.", comment: "Glooko status: one glucose reading was refused")
+            : String(format: LocalizedString("Glooko refused %ld readings. They're kept and tried again every hour, and newer readings keep sending.", comment: "Glooko status: several glucose readings were refused. The parameter is the number."), count)
     }
 
     private func saveGlucose(_ outbox: GlucoseOutbox) throws {
@@ -995,7 +1006,7 @@ public final class GlookoService: Service {
                 try check(generation)
                 let batch = try queue.sync { () throws -> [SourceGlucose] in
                     guard lifecycle == generation, glucoseTaskID == id, glucoseEnabled, glucoseQueryDrained else { throw CancellationError() }
-                    guard var outbox = glucose else { throw ServiceError.blocked(glucoseStorageError ?? "Glucose storage is unavailable") }
+                    guard var outbox = glucose else { throw ServiceError.blocked(glucoseStorageError ?? LocalizedString("Loop's record of glucose sent to Glooko is unavailable", comment: "Glooko error: saved glucose uploads aren't loaded")) }
                     let due = Array(outbox.sendable(at: Date()).prefix(500))
                     if !due.isEmpty {
                         outbox.markSubmitted(due)
@@ -1025,7 +1036,7 @@ public final class GlookoService: Service {
                     if let status = submission.rejectedStatus {
                         recordDiagnostic("glucose error", "Glooko rejected a file of \(submission.rejected.count) readings (HTTP \(status)); trying again in an hour")
                     }
-                    currentStatus.glucoseDetail = "\(confirmed.count) of \(batch.count) readings verified in Glooko records and graphs"
+                    currentStatus.glucoseDetail = String(format: LocalizedString("%1$ld of %2$ld readings verified in Glooko records and graphs", comment: "Glooko status: result of a glucose batch. The parameters are counts."), confirmed.count, batch.count)
                         + (skipped.isEmpty ? "" : "; \(skipped.count) skipped")
                     recordDiagnostic("glucose", "\(confirmed.count) of \(batch.count) readings verified in stored records and graphs")
                     recordSkippedGlucose(skipped)
@@ -1049,32 +1060,32 @@ public final class GlookoService: Service {
         if skipped.count > 5 { recordDiagnostic("glucose skipped", "\(skipped.count - 5) more readings skipped") }
     }
 
+    static let testAlertID = "diagnostic-test"
+
+    /// Debug builds only: the settings screen offers this behind Loop's debug features.
     public func sendTestAlert() {
-        let content = Alert.Content(title: "Glooko test alert", body: "This checks Loop's Glooko alert delivery. No account or upload failure is being reported.", acknowledgeActionButtonLabel: "OK")
+        let content = Alert.Content(title: "Glooko test alert", body: "This checks Loop's Glooko alert delivery. Nothing is wrong.", acknowledgeActionButtonLabel: "OK")
         Task { @MainActor [weak self] in
             guard let self, !self.queue.sync(execute: { self.deleted }) else { return }
-            await self.serviceDelegate?.issueAlert(Alert(identifier: .init(managerIdentifier: Self.pluginIdentifier, alertIdentifier: "diagnostic-test"),
-                foregroundContent: content, backgroundContent: content, trigger: .immediate))
+            await self.serviceDelegate?.issueAlert(Alert(identifier: .init(managerIdentifier: Self.pluginIdentifier, alertIdentifier: Self.testAlertID),
+                foregroundContent: content, backgroundContent: content, trigger: .immediate, interruptionLevel: .active))
         }
     }
 
     private func publishHealthAlerts() {
         let evaluation = queue.sync { () -> GlookoSyncHealth.Delivery in
             guard !deleted, onboarded else { return .init(issue: [], retract: []) }
-            var pending = Set<GlookoSyncHealth.Stream>()
+            var pending = Set<GlookoSyncHealth.Stream>(), rejected = Set<GlookoSyncHealth.Stream>()
             if insulinEnabled, insulin?.due.isEmpty == false { pending.insert(.insulin) }
+            if insulinEnabled, insulin?.due.contains(where: { insulinHeld[$0.guid] != nil }) == true { rejected.insert(.insulin) }
             if carbs?.due.isEmpty == false { pending.insert(.carbs) }
             if glucoseEnabled, glucose?.due.isEmpty == false { pending.insert(.glucose) }
-            var reason = (insulinEnabled ? insulinStorageError : nil) ?? carbStorageError ?? (glucoseEnabled ? glucoseStorageError : nil)
-            if sourceReplayRequired { reason = currentStatus.sourceReplayDetail }
-            if insulinEnabled {
-                if Date().timeIntervalSince(connectedAt) > 300, contexts.last?.isRealPump != true {
-                    reason = reason ?? "A real pump source is unavailable. Insulin uploads are paused."
-                }
-                if let waiting = sourceStreamsWaitingSince, Date().timeIntervalSince(waiting) > alertThreshold { reason = "Loop has not finished reading the dose and settings streams. Insulin uploads are paused." }
-            }
-            let rejected: Set<GlookoSyncHealth.Stream> = glucoseEnabled && glucose?.rejected.isEmpty == false ? [.glucose] : []
-            let delivery = syncHealth.notifications(pending: pending, rejected: rejected, pausedReason: reason, threshold: alertThreshold, canDeliver: serviceDelegate != nil)
+            if glucoseEnabled, glucose?.rejected.isEmpty == false { rejected.insert(.glucose) }
+            // Storage that won't load stops sending before anything can wait, so it counts towards the outage alert.
+            let blocked = (insulinEnabled && insulinStorageError != nil) || carbStorageError != nil || (glucoseEnabled && glucoseStorageError != nil)
+            let lastConfirmed = [currentStatus.lastConfirmedAt, currentStatus.lastCarbConfirmedAt, currentStatus.lastGlucoseConfirmedAt].compactMap { $0 }.max()
+            let delivery = syncHealth.notifications(pending: pending, rejected: rejected, blocked: blocked, lastConfirmed: lastConfirmed,
+                                                    canDeliver: serviceDelegate != nil)
             scheduleHealthCheck()
             return delivery
         }
@@ -1084,18 +1095,36 @@ public final class GlookoService: Service {
             for id in evaluation.retract {
                 await issuer.retractAlert(identifier: .init(managerIdentifier: Self.pluginIdentifier, alertIdentifier: id))
             }
-            for notice in evaluation.issue {
-                let content = Alert.Content(title: notice.title, body: notice.message, acknowledgeActionButtonLabel: "OK")
-                await issuer.issueAlert(Alert(identifier: .init(managerIdentifier: Self.pluginIdentifier, alertIdentifier: notice.id),
-                    foregroundContent: content, backgroundContent: content, trigger: .immediate))
-            }
+            for notice in evaluation.issue { await issuer.issueAlert(Self.alert(for: notice)) }
         }
     }
-    /// Called on the state queue after a source stream callback.
-    private func noteSourceDrain() {
-        if doseQueryDrained && settingsQueryDrained { sourceStreamsWaitingSince = nil }
-        else if sourceStreamsWaitingSince == nil { sourceStreamsWaitingSince = Date() }
+
+    /// Only signing in matches the urgency of Loop's own alerts, as TidepoolService's does. The others can wait out a Focus mode.
+    public static func alert(for notice: GlookoSyncHealth.Notice) -> Alert {
+        let title: String, body: String, level: Alert.InterruptionLevel
+        switch notice {
+        case .authenticationNeeded:
+            title = LocalizedString("Sign in to Glooko", comment: "Title of the alert raised when Glooko needs the user to sign in again.")
+            body = LocalizedString("Loop can't send data to Glooko until you sign in again. Open Loop's Settings, tap Glooko and sign in. Your data is kept and sends once you're signed in.",
+                                   comment: "Body of the alert raised when Glooko needs the user to sign in again.")
+            level = .timeSensitive
+        case .recordsRejected:
+            title = LocalizedString("Glooko is refusing some data", comment: "Title of the alert raised when Glooko keeps refusing some records Loop sent.")
+            body = LocalizedString("Glooko won't accept some of the data Loop sent. Loop keeps it and tries again every hour, and newer data still sends. To see which entries, open Loop's Settings, tap Glooko, then Diagnostics.",
+                                   comment: "Body of the alert raised when Glooko keeps refusing some records Loop sent.")
+            level = .active
+        case .uploadsStalled:
+            title = LocalizedString("Nothing sent to Glooko for a day", comment: "Title of the alert raised when nothing has reached Glooko for 24 hours.")
+            body = LocalizedString("Loop hasn't been able to send anything to Glooko for 24 hours. Your data is kept on this iPhone and sends once Loop can reach Glooko. To see why, open Loop's Settings and tap Glooko.",
+                                   comment: "Body of the alert raised when nothing has reached Glooko for 24 hours.")
+            level = .active
+        }
+        let content = Alert.Content(title: title, body: body,
+                                    acknowledgeActionButtonLabel: LocalizedString("OK", comment: "Button that dismisses a Glooko alert."))
+        return Alert(identifier: .init(managerIdentifier: pluginIdentifier, alertIdentifier: notice.rawValue),
+                     foregroundContent: content, backgroundContent: content, trigger: .immediate, interruptionLevel: level)
     }
+
     /// One owned wake-up at a time. BLE/foreground source activity also evaluates health; iOS may suspend
     /// this task while the host is not executing, so it does not replace Loop's own not-running alerts.
     private func scheduleHealthCheck() {
@@ -1144,7 +1173,7 @@ public final class GlookoService: Service {
     private func restoreDiagnostics(_ accountID: String) {
         do { diagnosticState = try diagnosticRepository.load(accountID: accountID); diagnosticStorageError = nil; diagnosticPersistenceAvailable = true }
         catch {
-            diagnosticStorageError = "Saved diagnostics could not be read: \(GlookoClient.errorDescription(error))"
+            diagnosticStorageError = String(format: LocalizedString("Couldn't read saved diagnostics: %@", comment: "Glooko error: saved diagnostics couldn't be read. The parameter is the error."), GlookoClient.errorDescription(error))
             diagnosticPersistenceAvailable = false // Preserve the unreadable file for investigation.
         }
     }
@@ -1154,7 +1183,7 @@ public final class GlookoService: Service {
         diagnosticState.record(.init(category: category, message: message))
         guard let accountID, diagnosticPersistenceAvailable else { return }
         do { try diagnosticRepository.save(diagnosticState, accountID: accountID); diagnosticStorageError = nil }
-        catch { diagnosticStorageError = "Diagnostics could not be saved: \(GlookoClient.errorDescription(error))" }
+        catch { diagnosticStorageError = String(format: LocalizedString("Couldn't save diagnostics: %@", comment: "Glooko error: diagnostics couldn't be saved. The parameter is the error."), GlookoClient.errorDescription(error)) }
     }
 
     private func observeRequests(_ transport: GlookoClient, generation: UUID) {
@@ -1191,7 +1220,7 @@ public final class GlookoService: Service {
                     }
                     let captured = try self.queue.sync { () throws -> ([InsulinOutbox.Entry], TimeZone, [SourceGlucose]) in
                         guard self.lifecycle == generation, !self.deleted, let outbox = self.insulin else {
-                            throw ServiceError.blocked(self.insulinStorageError ?? "Insulin history is unavailable")
+                            throw ServiceError.blocked(self.insulinStorageError ?? LocalizedString("Loop's record of insulin sent to Glooko is unavailable", comment: "Glooko error: saved insulin uploads aren't loaded"))
                         }
                         self.recordDiagnostic("live check", "Starting read-only insulin entry verification")
                         return (outbox.confirmedEntries, self.contexts.last?.timeZone ?? .current, self.glucose?.entries.values.filter { $0.confirmed }.map(\.reading) ?? [])
@@ -1231,9 +1260,10 @@ public final class GlookoService: Service {
     private static func sessionService(_ id: String) -> String { "GlookoService.\(GlookoAccount(id: id, email: "").storageKey).Session" }
 
     public enum ServiceError: Error, CustomStringConvertible {
-        case signInRequired, blocked(String)
+        /// `waiting` is a normal hold, such as no pump yet. It shows in the status screen, not as an error.
+        case signInRequired, blocked(String), waiting(String)
         public var description: String {
-            switch self { case .signInRequired: return "Sign in to Glooko again"; case let .blocked(reason): return reason }
+            switch self { case .signInRequired: return LocalizedString("Sign in to Glooko again.", comment: "Glooko error: the user must sign in again"); case let .blocked(reason), let .waiting(reason): return reason }
         }
     }
 }
@@ -1248,13 +1278,12 @@ extension GlookoService: RemoteDataService {
     public func uploadDoseData(created: [DoseEntry], deleted: [DoseEntry]) async throws {
         do {
             try queue.sync {
-                guard !self.deleted, let accountID else { throw ServiceError.blocked("Sign in before storing pump history") }
+                guard !self.deleted, let accountID else { throw ServiceError.blocked(LocalizedString("Sign in to Glooko before Loop can keep insulin for it.", comment: "Glooko error: insulin arrived while signed out")) }
                 if insulin == nil { restoreInsulin(accountID) }
-                guard var outbox = insulin else { throw ServiceError.blocked(insulinStorageError ?? "Insulin storage is unavailable") }
+                guard var outbox = insulin else { throw ServiceError.blocked(insulinStorageError ?? LocalizedString("Loop's record of insulin sent to Glooko is unavailable", comment: "Glooko error: saved insulin uploads aren't loaded")) }
                 outbox.stage(created: created.compactMap(\.sourceDose), deleted: deleted.compactMap(\.sourceDose))
                 try saveInsulin(outbox)
                 doseQueryDrained = created.isEmpty && deleted.isEmpty
-                noteSourceDrain()
                 diagnosticState.lastDoseCallback = Date()
                 recordDiagnostic("source", "Dose callback: \(created.count) created, \(deleted.count) deleted; drained \(doseQueryDrained)")
             }
@@ -1282,7 +1311,6 @@ extension GlookoService: RemoteDataService {
                 owned.reportingContextData = try JSONEncoder().encode(updated)
                 try repository.save(owned)
                 history = owned; contexts = updated; settingsQueryDrained = stored.isEmpty
-                noteSourceDrain()
                 diagnosticState.lastSettingsCallback = Date()
                 recordDiagnostic("source", "Settings callback: \(stored.count) snapshots; drained \(settingsQueryDrained)")
             }
@@ -1298,9 +1326,9 @@ extension GlookoService: RemoteDataService {
     public func uploadCarbData(created: [SyncCarbObject], updated: [SyncCarbObject], deleted: [SyncCarbObject]) async throws {
         do {
             try queue.sync {
-                guard !self.deleted, accountID != nil else { throw ServiceError.blocked("Sign in before storing carbs") }
+                guard !self.deleted, accountID != nil else { throw ServiceError.blocked(LocalizedString("Sign in to Glooko before Loop can keep carbs for it.", comment: "Glooko error: carbs arrived while signed out")) }
                 if carbs == nil, let accountID { restoreCarbs(accountID) }
-                guard var outbox = carbs else { throw ServiceError.blocked(carbStorageError ?? "Carb storage is unavailable") }
+                guard var outbox = carbs else { throw ServiceError.blocked(carbStorageError ?? LocalizedString("Loop's record of carbs sent to Glooko is unavailable", comment: "Glooko error: saved carb uploads aren't loaded")) }
                 // Only carbs entered in Loop, matching insulin. Other apps' entries in Health, Glooko's own
                 // included, may already reach Glooko another way and would be counted twice.
                 let source = (created + updated + deleted).filter(\.createdByCurrentApp)
@@ -1316,7 +1344,7 @@ extension GlookoService: RemoteDataService {
             changed()
             Task { await sendCarbs() }
         } catch {
-            queue.sync { currentStatus.carbError = "Could not store carbs: \(GlookoClient.errorDescription(error))" }
+            queue.sync { currentStatus.carbError = String(format: LocalizedString("Couldn't save carbs for Glooko: %@", comment: "Glooko error: carbs couldn't be saved. The parameter is the error."), GlookoClient.errorDescription(error)) }
             changed(); throw error
         }
     }
@@ -1328,7 +1356,7 @@ extension GlookoService: RemoteDataService {
             try queue.sync {
                 guard !deleted, let accountID else { throw ServiceError.signInRequired }
                 if glucose == nil { restoreGlucose(accountID) }
-                guard var outbox = glucose else { throw ServiceError.blocked(glucoseStorageError ?? "Glucose storage is unavailable") }
+                guard var outbox = glucose else { throw ServiceError.blocked(glucoseStorageError ?? LocalizedString("Loop's record of glucose sent to Glooko is unavailable", comment: "Glooko error: saved glucose uploads aren't loaded")) }
                 let eligible = stored.filter { sample in
                     let device = [sample.device?.name, sample.device?.manufacturer, sample.device?.model].compactMap { $0 }.joined(separator: " ").lowercased()
                     return !sample.wasUserEntered && !sample.isDisplayOnly && sample.condition == nil &&
@@ -1360,3 +1388,4 @@ extension GlookoService: RemoteDataService {
     public func uploadCgmEventData(_ stored: [PersistedCgmEvent]) async throws {}
     public func remoteNotificationWasReceived(_ notification: [String: AnyObject]) async throws {}
 }
+

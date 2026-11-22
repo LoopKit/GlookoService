@@ -7,7 +7,7 @@ public struct CarbOutboxRepository {
 
     public enum Failure: Error, CustomStringConvertible {
         case missingOutbox
-        public var description: String { "The saved carb outbox is missing. Restore its backup before continuing." }
+        public var description: String { LocalizedString("Loop's record of carbs sent to Glooko is missing. Restore its backup before continuing.", comment: "Glooko error: saved carb uploads are missing") }
     }
 
     private func folder(_ accountID: String) -> URL {

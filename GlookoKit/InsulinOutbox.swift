@@ -369,7 +369,7 @@ public extension GlookoRecords {
 public extension GlookoClient {
     /// Upserts the entries, then reads `insulins` back and returns those Glooko holds exactly as sent.
     func submitInsulin(_ entries: [InsulinOutbox.Entry], timeZone: TimeZone) async throws -> (confirmed: [InsulinOutbox.Entry], heldDeleted: [InsulinOutbox.Entry], detail: String) {
-        guard !entries.isEmpty else { return ([], [], "No insulin to send") }
+        guard !entries.isEmpty else { return ([], [], LocalizedString("No insulin to send", comment: "Glooko status: the latest batch had no insulin")) }
         try Task.checkCancellation()
         var readbackFrom = Date().addingTimeInterval(-300)
         let uptime = ProcessInfo.processInfo.systemUptime
@@ -402,8 +402,8 @@ public extension GlookoClient {
                 heldDeleted += unresolved.filter { !$0.deleted && full.match(guid: $0.guid).0 == .foundDeleted }
             }
         }
-        let held = heldDeleted.isEmpty ? "" : "; \(heldDeleted.count) held deleted by Glooko will be re-sent under new identities"
-        return (confirmed, heldDeleted, "\(confirmed.count) of \(entries.count) insulin entries confirmed in Glooko" + held)
+        let held = heldDeleted.isEmpty ? "" : String(format: LocalizedString("; %ld that Glooko holds as deleted will be sent again as new entries", comment: "Glooko status: added to the batch result. The parameter is a number of insulin entries."), heldDeleted.count)
+        return (confirmed, heldDeleted, String(format: LocalizedString("%1$ld of %2$ld insulin entries confirmed in Glooko", comment: "Glooko status: result of an insulin batch. The parameters are counts."), confirmed.count, entries.count) + held)
     }
 
     /// GETs only. Nil when the read is incomplete, so the caller can't take that as absent.
@@ -452,7 +452,7 @@ public struct InsulinOutboxRepository {
 
     public enum Failure: Error, CustomStringConvertible {
         case missingOutbox
-        public var description: String { "The saved insulin outbox is missing. Restore its backup before continuing." }
+        public var description: String { LocalizedString("Loop's record of insulin sent to Glooko is missing. Restore its backup before continuing.", comment: "Glooko error: saved insulin uploads are missing") }
     }
 
     private func folder(_ accountID: String) -> URL {

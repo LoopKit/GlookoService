@@ -95,9 +95,9 @@ final class ServiceUploadTests: XCTestCase {
                                  firmwareVersion: nil, softwareVersion: nil, localIdentifier: "simulated", udiDeviceIdentifier: nil)
         try await service.uploadSettingsData([completeSettings(insulinType: .novolog, pumpDevice: simulator)])
         try await service.uploadSettingsData([])
-        let logged = DoseEntry(type: .bolus, startDate: start.addingTimeInterval(600), value: 2, unit: .units, decisionId: nil,
+        let logged = DoseEntry(type: .bolus, startDate: start.addingTimeInterval(600), value: 2, unit: .units,
                                deliveredUnits: 2, syncIdentifier: "logged", manuallyEntered: true)
-        let simulated = DoseEntry(type: .bolus, startDate: start.addingTimeInterval(900), value: 3, unit: .units, decisionId: nil,
+        let simulated = DoseEntry(type: .bolus, startDate: start.addingTimeInterval(900), value: 3, unit: .units,
                                   deliveredUnits: 3, syncIdentifier: "simulated")
         try await service.uploadDoseData(created: [logged, simulated], deleted: [])
         try await service.uploadDoseData(created: [], deleted: [])
@@ -123,7 +123,7 @@ final class ServiceUploadTests: XCTestCase {
         try await service.uploadSettingsData([])
         OfflineGlooko.refuseInsulinEntries(worth: 4)
         let doses = (1...7).map { index in
-            DoseEntry(type: .bolus, startDate: start.addingTimeInterval(TimeInterval(index) * 300), value: Double(index), unit: .units, decisionId: nil,
+            DoseEntry(type: .bolus, startDate: start.addingTimeInterval(TimeInterval(index) * 300), value: Double(index), unit: .units,
                       deliveredUnits: Double(index), syncIdentifier: "bolus-\(index)")
         }
         try await service.uploadDoseData(created: doses, deleted: [])
@@ -177,15 +177,15 @@ final class ServiceUploadTests: XCTestCase {
         ])
         try await service.uploadSettingsData([])
         let doses = [
-            DoseEntry(type: .bolus, startDate: start.addingTimeInterval(600), value: 2, unit: .units, decisionId: nil,
+            DoseEntry(type: .bolus, startDate: start.addingTimeInterval(600), value: 2, unit: .units,
                       deliveredUnits: 2, syncIdentifier: "original-type", insulinType: .lyumjev),
-            DoseEntry(type: .bolus, startDate: start.addingTimeInterval(1800), value: 1, unit: .units, decisionId: nil,
+            DoseEntry(type: .bolus, startDate: start.addingTimeInterval(1800), value: 1, unit: .units,
                       deliveredUnits: 1, syncIdentifier: "old-settings"),
-            DoseEntry(type: .bolus, startDate: start.addingTimeInterval(5400), value: 3, unit: .units, decisionId: nil,
+            DoseEntry(type: .bolus, startDate: start.addingTimeInterval(5400), value: 3, unit: .units,
                       deliveredUnits: 3, syncIdentifier: "new-settings"),
             DoseEntry(type: .basal, startDate: start.addingTimeInterval(3000), endDate: start.addingTimeInterval(4200),
-                      value: 1, unit: .unitsPerHour, decisionId: nil, syncIdentifier: "spans-drug-change"),
-            DoseEntry(type: .bolus, startDate: start.addingTimeInterval(6000), value: 0.4, unit: .units, decisionId: nil,
+                      value: 1, unit: .unitsPerHour, syncIdentifier: "spans-drug-change"),
+            DoseEntry(type: .bolus, startDate: start.addingTimeInterval(6000), value: 0.4, unit: .units,
                       deliveredUnits: 0.4, syncIdentifier: "automatic", automatic: true)
         ]
         try await service.uploadDoseData(created: doses, deleted: [])
@@ -335,7 +335,7 @@ final class ServiceUploadTests: XCTestCase {
         defer { NSTimeZone.default = saved }
         try await service.uploadGlucoseData([sensor("present", 120), sensor("refused", 121, at: 300)])
         try await service.uploadGlucoseData([])
-        try await eventually { service.status.glucoseError?.contains("Glooko rejected 1 reading.") == true }
+        try await eventually { service.status.glucoseError?.contains("Glooko refused 1 reading.") == true }
         XCTAssertEqual(service.summary.pendingGlucose, 1, "The reading already in Glooko is confirmed even though the file failed")
         XCTAssertEqual(OfflineGlooko.glucoseWriteCount, 1)
 
@@ -386,7 +386,7 @@ final class ServiceUploadTests: XCTestCase {
         let original = try await signedIn()
         try await original.uploadSettingsData([completeSettings()])
         try await original.uploadSettingsData([])
-        let basal = DoseEntry(type: .basal, startDate: start, endDate: start.addingTimeInterval(3600), value: 1, unit: .unitsPerHour, decisionId: nil, syncIdentifier: "basal")
+        let basal = DoseEntry(type: .basal, startDate: start, endDate: start.addingTimeInterval(3600), value: 1, unit: .unitsPerHour, syncIdentifier: "basal")
         try await original.uploadDoseData(created: [basal], deleted: [])
         try await original.uploadDoseData(created: [], deleted: [])
         try await eventually { !OfflineGlooko.insulinRecords.isEmpty }
@@ -404,14 +404,13 @@ final class ServiceUploadTests: XCTestCase {
         await legacy.uploadIfNeeded(force: true)
         XCTAssertNil(legacy.status.lastError)
         await MainActor.run {}
-        let next = DoseEntry(type: .basal, startDate: start.addingTimeInterval(3600), endDate: start.addingTimeInterval(4200), value: 0.5, unit: .unitsPerHour, decisionId: nil, syncIdentifier: "next-basal")
+        let next = DoseEntry(type: .basal, startDate: start.addingTimeInterval(3600), endDate: start.addingTimeInterval(4200), value: 0.5, unit: .unitsPerHour, syncIdentifier: "next-basal")
         try await restored.uploadDoseData(created: [next], deleted: [])
         await MainActor.run {}
         try await restored.uploadDoseData(created: [], deleted: [])
         try await Task.sleep(nanoseconds: 200_000_000)
         let issued = await MainActor.run { host.issued }
-        XCTAssertFalse(issued.contains { $0.identifier.alertIdentifier == "uploads-paused" },
-                       "A changed batch followed by Loop's drain is normal operation: \(issued.map(\.foregroundContent?.body))")
+        XCTAssertTrue(issued.isEmpty, "A changed batch followed by Loop's drain is normal operation: \(issued.map(\.foregroundContent?.body))")
     }
 
     func testARestoredServiceStillWaitsForAStreamThatWasMidDrain() async throws {
@@ -419,12 +418,14 @@ final class ServiceUploadTests: XCTestCase {
         try await original.uploadSettingsData([completeSettings()])
         try await original.uploadSettingsData([])
         try await original.uploadDoseData(created: [], deleted: [])
-        let basal = DoseEntry(type: .basal, startDate: start, endDate: start.addingTimeInterval(3600), value: 1, unit: .unitsPerHour, decisionId: nil, syncIdentifier: "basal")
+        let basal = DoseEntry(type: .basal, startDate: start, endDate: start.addingTimeInterval(3600), value: 1, unit: .unitsPerHour, syncIdentifier: "basal")
         try await original.uploadDoseData(created: [basal], deleted: [])
         let restored = try XCTUnwrap(GlookoService(rawState: original.rawState)); services.append(restored)
         await restored.uploadIfNeeded(force: true)
-        XCTAssertEqual(restored.status.lastError, "Waiting for Loop to finish reading source history and settings")
+        XCTAssertNil(restored.status.lastError, "Waiting for Loop is a quiet hold, not an error")
+        XCTAssertEqual(restored.status.insulinWaiting, GlookoService.waitingForLoopHistory)
         try await restored.uploadDoseData(created: [], deleted: [])
+        XCTAssertNotEqual(restored.status.insulinWaiting, GlookoService.waitingForLoopHistory)
         try await eventually { !OfflineGlooko.insulinRecords.isEmpty }
     }
 
@@ -544,10 +545,10 @@ final class ServiceUploadTests: XCTestCase {
         await service.uploadIfNeeded(force: true)
         // Finish the initial empty-source callbacks before establishing the authentication interleaving.
         try await Task.sleep(nanoseconds: 100_000_000)
-        let basal = DoseEntry(type: .basal, startDate: start, endDate: start.addingTimeInterval(3600), value: 1, unit: .unitsPerHour, decisionId: nil, syncIdentifier: "basal")
-        let bolus = DoseEntry(type: .bolus, startDate: start.addingTimeInterval(600), value: 1, unit: .units, decisionId: nil, deliveredUnits: 1, syncIdentifier: "bolus")
+        let basal = DoseEntry(type: .basal, startDate: start, endDate: start.addingTimeInterval(3600), value: 1, unit: .unitsPerHour, syncIdentifier: "basal")
+        let bolus = DoseEntry(type: .bolus, startDate: start.addingTimeInterval(600), value: 1, unit: .units, deliveredUnits: 1, syncIdentifier: "bolus")
         // Later delivery lets the basal's second clock hour finish; an hour is never sent past the latest evidence.
-        let after = DoseEntry(type: .tempBasal, startDate: start.addingTimeInterval(3600), endDate: Date().addingTimeInterval(-1800), value: 0, unit: .unitsPerHour, decisionId: nil, syncIdentifier: "after")
+        let after = DoseEntry(type: .tempBasal, startDate: start.addingTimeInterval(3600), endDate: Date().addingTimeInterval(-1800), value: 0, unit: .unitsPerHour, syncIdentifier: "after")
         OfflineGlooko.hold("GET /api/v2/users")
         try await service.uploadDoseData(created: [basal, bolus, after], deleted: [])
         try await service.uploadDoseData(created: [], deleted: [])
@@ -570,7 +571,7 @@ final class ServiceUploadTests: XCTestCase {
         try FileManager.default.removeItem(at: accountFolder.appendingPathComponent("insulin-initialised"))
         try Data("damaged history".utf8).write(to: accountFolder.appendingPathComponent("pump-history.json"))
         let restored = try XCTUnwrap(GlookoService(rawState: state)); services.append(restored)
-        let bolus = DoseEntry(type: .bolus, startDate: start, value: 1, unit: .units, decisionId: nil, deliveredUnits: 1, syncIdentifier: "bolus")
+        let bolus = DoseEntry(type: .bolus, startDate: start, value: 1, unit: .units, deliveredUnits: 1, syncIdentifier: "bolus")
         do {
             try await restored.uploadDoseData(created: [bolus], deleted: [])
             XCTFail("Loop must keep the dose until the history is restored")
@@ -632,24 +633,44 @@ final class ServiceUploadTests: XCTestCase {
         XCTAssertEqual(OfflineGlooko.signInCount, 2)
     }
 
-    func testDisabledInsulinStorageFailureOnlyAlertsAfterInsulinIsEnabled() async throws {
+    /// A storage failure shows in the status screen. It alerts only through the day-long outage alert, never at once.
+    func testInsulinStorageFailureShowsInStatusWithoutAnAlert() async throws {
         let service = try await signedIn()
-        service.configureUploads(insulin: false, cellular: true)
         try Data("damaged insulin".utf8).write(to: accountFolder.appendingPathComponent("insulin.json"))
         let restored = try XCTUnwrap(GlookoService(rawState: service.rawState)); services.append(restored)
         let host = RecordingHost(); restored.serviceDelegate = host
         XCTAssertNotNil(restored.status.lastError)
         await MainActor.run {}
         try await Task.sleep(nanoseconds: 200_000_000)
-        let disabled = await MainActor.run { host.issued }
-        XCTAssertFalse(disabled.contains { $0.identifier.alertIdentifier == "uploads-paused" })
-        restored.configureUploads(insulin: true, cellular: true)
-        for _ in 0..<100 {
-            if await MainActor.run(body: { host.issued.contains { $0.identifier.alertIdentifier == "uploads-paused" } }) { break }
-            try await Task.sleep(nanoseconds: 20_000_000)
-        }
-        let enabled = await MainActor.run { host.issued }
-        XCTAssertTrue(enabled.contains { $0.identifier.alertIdentifier == "uploads-paused" })
+        let issued = await MainActor.run { host.issued }
+        XCTAssertTrue(issued.isEmpty, "\(issued.map(\.identifier.alertIdentifier))")
+    }
+
+    /// No pump set up, or a simulator: insulin is held quietly, with no error and no alert.
+    func testNoRealPumpHoldsInsulinQuietly() async throws {
+        let service = try await signedIn()
+        let host = RecordingHost(); service.serviceDelegate = host
+        let simulator = HKDevice(name: "MockPumpManager", manufacturer: "LoopKit", model: "Simulator", hardwareVersion: nil,
+                                 firmwareVersion: nil, softwareVersion: nil, localIdentifier: "simulated", udiDeviceIdentifier: nil)
+        try await service.uploadSettingsData([completeSettings(pumpDevice: simulator)])
+        try await service.uploadSettingsData([])
+        try await service.uploadDoseData(created: [], deleted: [])
+        await service.uploadIfNeeded(force: true)
+        XCTAssertNil(service.status.lastError)
+        XCTAssertEqual(service.status.insulinWaiting, GlookoService.waitingForPump)
+        await MainActor.run {}
+        try await Task.sleep(nanoseconds: 200_000_000)
+        let issued = await MainActor.run { host.issued }
+        XCTAssertTrue(issued.isEmpty, "\(issued.map(\.identifier.alertIdentifier))")
+    }
+
+    func testAlertsAreLocalisableAndOnlySignInIsTimeSensitive() {
+        let auth = GlookoService.alert(for: .authenticationNeeded)
+        XCTAssertEqual(auth.interruptionLevel, .timeSensitive)
+        XCTAssertEqual(GlookoService.alert(for: .recordsRejected).interruptionLevel, .active)
+        XCTAssertEqual(GlookoService.alert(for: .uploadsStalled).interruptionLevel, .active)
+        XCTAssertEqual(auth.foregroundContent?.actions.first?.label, "OK")
+        XCTAssertEqual(auth.identifier.alertIdentifier, "authentication-needed")
     }
 
     func testLegacyReportingClocksSurviveTravelRestartVerificationAndEdits() async throws {
@@ -658,7 +679,7 @@ final class ServiceUploadTests: XCTestCase {
         try await service.uploadSettingsData([])
         func bolus(_ units: Double) -> DoseEntry {
             DoseEntry(type: .bolus, startDate: start.addingTimeInterval(600), value: units, unit: .units,
-                      decisionId: nil, deliveredUnits: units, syncIdentifier: "clock-bolus")
+                      deliveredUnits: units, syncIdentifier: "clock-bolus")
         }
         try await service.uploadDoseData(created: [bolus(2)], deleted: [])
         try await service.uploadDoseData(created: [], deleted: [])

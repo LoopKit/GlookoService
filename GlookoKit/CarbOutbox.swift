@@ -68,7 +68,7 @@ public struct CarbOutbox: Codable, Equatable, Sendable {
 
     public enum Failure: Error, CustomStringConvertible {
         case ambiguousLegacyIdentity(String)
-        public var description: String { "A saved carb entry cannot yet be matched to one source. Its original Glooko identity has been retained." }
+        public var description: String { LocalizedString("A saved carb entry can't yet be matched to one entry in Loop. Its original Glooko entry is kept.", comment: "Glooko error: an old carb entry can't be matched") }
     }
 
     /// Applies source versions in order. A migration must prove ownership before reusing a legacy GUID.
@@ -160,7 +160,7 @@ public struct CarbOutbox: Codable, Equatable, Sendable {
 public extension GlookoClient {
     /// Upserts the meal and food for each carb, then reads `foods` back and returns the carbs Glooko holds as sent.
     func submitCarbs(_ carbs: [SourceCarb], retiringMeals: Set<String> = [], timeZone: TimeZone) async throws -> (confirmed: [SourceCarb], detail: String) {
-        guard !carbs.isEmpty else { return ([], "No carbs to send") }
+        guard !carbs.isEmpty else { return ([], LocalizedString("No carbs to send", comment: "Glooko status: the latest batch had no carbs")) }
         try Task.checkCancellation()
         let started = Date()
         var readbackFrom = started.addingTimeInterval(-300)
@@ -184,7 +184,7 @@ public extension GlookoClient {
             try Task.checkCancellation()
             if [301, 302, 303, 307, 308, 401, 403, 421].contains(result.status) { throw GlookoError.authenticationRequired(result.status) }
             guard (200..<300).contains(result.status) else {
-                throw GlookoError.requestRejected("Glooko rejected the carb \(resource) (HTTP \(result.status))")
+                throw GlookoError.requestRejected(String(format: LocalizedString("Glooko refused the carb entry (HTTP %ld)", comment: "Glooko error: a carb entry was refused. The parameter is the HTTP status code."), result.status))
             }
             if let serverDate = result.serverDate {
                 // The cursor is server update time, not the food's clinical timestamp. Include the whole
@@ -222,6 +222,6 @@ public extension GlookoClient {
             try Task.checkCancellation()
             if case .complete = full.outcome { confirmed += unresolved.filter { matches($0, in: full) } }
         }
-        return (confirmed, "\(confirmed.count) of \(carbs.count) carb entries confirmed in Glooko")
+        return (confirmed, String(format: LocalizedString("%1$ld of %2$ld carb entries confirmed in Glooko", comment: "Glooko status: result of a carb batch. The parameters are counts."), confirmed.count, carbs.count))
     }
 }

@@ -43,9 +43,8 @@ struct DiagnosticsView: View {
     private let refresh = Timer.publish(every: 2, on: .main, in: .common).autoconnect()
     init(service: GlookoService, build: String) { _model = StateObject(wrappedValue: DiagnosticsModel(service: service)); self.build = build }
     private func time(_ value: Date?) -> String {
-        guard let value else { return "Not yet" }
-        let f = DateFormatter(); f.locale = Locale(identifier: "en_GB"); f.dateFormat = "d MMM HH:mm:ss"
-        return f.string(from: value)
+        guard let value else { return LocalizedString("Not yet", comment: "Glooko settings: value when something hasn't happened yet") }
+        return GlookoDates.precise(value)
     }
     private func row(_ title: String, _ value: String) -> some View {
         HStack(alignment: .top) { Text(title); Spacer(); Text(value).foregroundColor(.secondary).multilineTextAlignment(.trailing) }
@@ -53,63 +52,63 @@ struct DiagnosticsView: View {
     var body: some View {
         NavigationView {
             Form {
-                Section(footer: Text("Reads back what Glooko has stored and compares it with what Loop sent. It doesn't send or change anything.")) {
-                    Button(model.checking || model.data.checking ? "Checking Glooko…" : "Check Glooko now") { model.check() }
+                Section(footer: Text(LocalizedString("Reads back what Glooko has stored and compares it with what Loop sent. It doesn't send or change anything.", comment: "Glooko diagnostics: section footer"))) {
+                    Button(model.checking || model.data.checking ? LocalizedString("Checking Glooko…", comment: "Glooko diagnostics: button title") : LocalizedString("Check Glooko now", comment: "Glooko diagnostics: button title")) { model.check() }
                         .disabled(model.checking || model.data.checking).accessibilityIdentifier("glooko-live-check")
                     if let report = model.data.state.lastInspection {
-                        row("Last check", time(report.checkedAt))
+                        row(LocalizedString("Last check", comment: "Glooko diagnostics: row title"), time(report.checkedAt))
                         Group {
-                            if report.insulinVerified { Label { Text("All insulin sent by Loop matches Glooko.") } icon: { Image(systemName: "checkmark.circle.fill").foregroundColor(.green) } }
-                            else { GlookoWarning(text: "Some insulin entries don't match Glooko. See Insulin below.") }
+                            if report.insulinVerified { Label { Text(LocalizedString("All insulin sent by Loop matches Glooko.", comment: "Glooko diagnostics: explanatory text")) } icon: { Image(systemName: "checkmark.circle.fill").foregroundColor(.green) } }
+                            else { GlookoWarning(text: LocalizedString("Some insulin entries don't match Glooko. See Insulin below.", comment: "Glooko diagnostics: warning")) }
                         }.accessibilityIdentifier("glooko-live-check-result")
                     }
                     if let error = model.data.state.inspectionError {
-                        GlookoWarning(text: "The last check failed, so the results below are from the check before it. \(error)")
+                        GlookoWarning(text: String(format: LocalizedString("The last check failed, so the results below are from the check before it. %@", comment: "Glooko diagnostics: warning when the latest Glooko check failed. The parameter is the error."), error))
                     }
                 }
-                Section(header: Text("Insulin"), footer: Text("Boluses are sent 10 minutes after they finish and basal 15 minutes after each hour ends.")) {
-                    row("Latest dose in Loop", time(model.data.latestSourceDose))
-                    row("Last received from Loop", time(model.data.state.lastDoseCallback))
-                    row("Loop history loaded", model.data.doseQueryDrained ? "Yes" : "No")
-                    row("Basal ready through", time(model.snapshot.summary.committedThrough))
-                    row("Last sent", time(model.snapshot.status.lastUploadAt))
-                    row("Last confirmed", time(model.snapshot.status.lastConfirmedAt))
-                    row("Waiting to send", String(model.data.pendingDoses))
+                Section(header: Text(LocalizedString("Insulin", comment: "Glooko diagnostics: section header")), footer: Text(LocalizedString("Boluses are sent 10 minutes after they finish and basal 15 minutes after each hour ends.", comment: "Glooko diagnostics: section footer"))) {
+                    row(LocalizedString("Latest dose in Loop", comment: "Glooko diagnostics: row title"), time(model.data.latestSourceDose))
+                    row(LocalizedString("Last received from Loop", comment: "Glooko diagnostics: row title"), time(model.data.state.lastDoseCallback))
+                    row(LocalizedString("Loop history loaded", comment: "Glooko diagnostics: row title"), model.data.doseQueryDrained ? LocalizedString("Yes", comment: "Glooko diagnostics: value of a yes or no row") : LocalizedString("No", comment: "Glooko diagnostics: value of a yes or no row"))
+                    row(LocalizedString("Basal ready through", comment: "Glooko diagnostics: row title"), time(model.snapshot.summary.committedThrough))
+                    row(LocalizedString("Last sent", comment: "Glooko diagnostics: row title"), time(model.snapshot.status.lastUploadAt))
+                    row(LocalizedString("Last confirmed", comment: "Glooko diagnostics: row title"), time(model.snapshot.status.lastConfirmedAt))
+                    row(LocalizedString("Waiting to send", comment: "Glooko diagnostics: row title"), String(model.data.pendingDoses))
                     if let report = model.data.state.lastInspection {
-                        row("Matched in Glooko", String(report.insulinMatched))
-                        row("Missing in Glooko", String(report.insulinMissing))
-                        row("Different in Glooko", String(report.insulinMismatched))
+                        row(LocalizedString("Matched in Glooko", comment: "Glooko diagnostics: row title"), String(report.insulinMatched))
+                        row(LocalizedString("Missing in Glooko", comment: "Glooko diagnostics: row title"), String(report.insulinMissing))
+                        row(LocalizedString("Different in Glooko", comment: "Glooko diagnostics: row title"), String(report.insulinMismatched))
                     }
                     if let error = model.snapshot.status.lastError { GlookoWarning(text: error) }
                 }
-                Section(header: Text("Glucose")) {
-                    row("Last received from Loop", time(model.data.state.lastGlucoseCallback))
-                    row("Loop history loaded", model.data.glucoseQueryDrained ? "Yes" : "No")
-                    row("Last confirmed", time(model.snapshot.status.lastGlucoseConfirmedAt))
-                    row("Waiting to confirm", String(model.data.pendingGlucose))
-                    row("Skipped (last 14 days)", String(model.data.skippedGlucose)).accessibilityIdentifier("glooko-glucose-skipped")
+                Section(header: Text(LocalizedString("Glucose", comment: "Glooko diagnostics: section header"))) {
+                    row(LocalizedString("Last received from Loop", comment: "Glooko diagnostics: row title"), time(model.data.state.lastGlucoseCallback))
+                    row(LocalizedString("Loop history loaded", comment: "Glooko diagnostics: row title"), model.data.glucoseQueryDrained ? LocalizedString("Yes", comment: "Glooko diagnostics: value of a yes or no row") : LocalizedString("No", comment: "Glooko diagnostics: value of a yes or no row"))
+                    row(LocalizedString("Last confirmed", comment: "Glooko diagnostics: row title"), time(model.snapshot.status.lastGlucoseConfirmedAt))
+                    row(LocalizedString("Waiting to confirm", comment: "Glooko diagnostics: row title"), String(model.data.pendingGlucose))
+                    row(LocalizedString("Skipped (last 14 days)", comment: "Glooko diagnostics: row title"), String(model.data.skippedGlucose)).accessibilityIdentifier("glooko-glucose-skipped")
                     if let glucose = model.data.state.lastInspection?.glucose {
-                        row("Expected in Glooko", String(glucose.expected))
-                        row("Stored in Glooko", String(glucose.matchedStored))
-                        row("Shown on Glooko graphs", String(glucose.matchedGraphed))
-                        row("Duplicate minutes", String(glucose.duplicates))
+                        row(LocalizedString("Expected in Glooko", comment: "Glooko diagnostics: row title"), String(glucose.expected))
+                        row(LocalizedString("Stored in Glooko", comment: "Glooko diagnostics: row title"), String(glucose.matchedStored))
+                        row(LocalizedString("Shown on Glooko graphs", comment: "Glooko diagnostics: row title"), String(glucose.matchedGraphed))
+                        row(LocalizedString("Duplicate minutes", comment: "Glooko diagnostics: row title"), String(glucose.duplicates))
                     }
                     if let error = model.snapshot.status.glucoseError { GlookoWarning(text: error) }
                 }
-                Section(header: Text("Carbs and settings")) {
-                    row("Last carb confirmed", time(model.snapshot.status.lastCarbConfirmedAt))
-                    row("Carbs waiting to confirm", String(model.data.pendingCarbs))
-                    row("Last settings from Loop", time(model.data.state.lastSettingsCallback))
-                    row("Settings history loaded", model.data.settingsQueryDrained ? "Yes" : "No")
+                Section(header: Text(LocalizedString("Carbs and settings", comment: "Glooko diagnostics: section header"))) {
+                    row(LocalizedString("Last carb confirmed", comment: "Glooko diagnostics: row title"), time(model.snapshot.status.lastCarbConfirmedAt))
+                    row(LocalizedString("Carbs waiting to confirm", comment: "Glooko diagnostics: row title"), String(model.data.pendingCarbs))
+                    row(LocalizedString("Last settings from Loop", comment: "Glooko diagnostics: row title"), time(model.data.state.lastSettingsCallback))
+                    row(LocalizedString("Settings history loaded", comment: "Glooko diagnostics: row title"), model.data.settingsQueryDrained ? LocalizedString("Yes", comment: "Glooko diagnostics: value of a yes or no row") : LocalizedString("No", comment: "Glooko diagnostics: value of a yes or no row"))
                     if let error = model.snapshot.status.carbError { GlookoWarning(text: error) }
                 }
-                Section(header: Text("Finding data in Glooko")) {
-                    Text("Open the Daily log for insulin and food entries. Glucose appears as Abbott/CSV data.")
+                Section(header: Text(LocalizedString("Finding data in Glooko", comment: "Glooko diagnostics: section header"))) {
+                    Text(LocalizedString("Open the Daily log for insulin and food entries. Glucose appears as Abbott/CSV data.", comment: "Glooko diagnostics: explanatory text"))
                     if let report = model.data.state.lastInspection { ForEach(report.reportWarnings, id: \.self) { GlookoWarning(text: $0) } }
                 }
-                Section(header: Text("Recent activity"), footer: Text("Keeps the last 250 events for up to 48 hours. Requests record only the address, result, time taken and size, never their contents.")) {
+                Section(header: Text(LocalizedString("Recent activity", comment: "Glooko diagnostics: section header")), footer: Text(LocalizedString("Keeps the last 250 events for up to 48 hours. Requests record only the address, result, time taken and size, never their contents.", comment: "Glooko diagnostics: section footer"))) {
                     if let error = model.data.storageError { GlookoWarning(text: error) }
-                    if model.data.state.events.isEmpty { Text("Activity will appear as Loop receives data or contacts Glooko.").foregroundColor(.secondary) }
+                    if model.data.state.events.isEmpty { Text(LocalizedString("Activity will appear as Loop receives data or contacts Glooko.", comment: "Glooko diagnostics: explanatory text")).foregroundColor(.secondary) }
                     ForEach(model.data.state.events.reversed()) { event in
                         VStack(alignment: .leading, spacing: 4) {
                             Text("\(time(event.date)) · \(event.category)").font(.caption).foregroundColor(.secondary)
@@ -117,14 +116,14 @@ struct DiagnosticsView: View {
                         }
                     }
                 }
-                Section(footer: Text("The shared report includes health-data times, counts and errors. Check it before you share it.")) {
+                Section(footer: Text(LocalizedString("The shared report includes health-data times, counts and errors. Check it before you share it.", comment: "Glooko diagnostics: section footer"))) {
                     Text(build).font(.caption).foregroundColor(.secondary)
                 }
             }
-            .navigationTitle("Diagnostics")
+            .navigationTitle(LocalizedString("Diagnostics", comment: "Glooko diagnostics: screen title"))
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
-                    Button("Done") { dismiss() }.accessibilityIdentifier("glooko-diagnostics-done")
+                    Button(LocalizedString("Done", comment: "Glooko diagnostics: button title")) { dismiss() }.accessibilityIdentifier("glooko-diagnostics-done")
                 }
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button { sharedReport = model.export(build: build); showingShare = true } label: {

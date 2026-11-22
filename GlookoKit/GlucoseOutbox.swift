@@ -209,7 +209,7 @@ public struct GlucoseOutboxRepository {
         do { return try StoredJSON.decoder().decode(GlucoseOutbox.self, from: Data(contentsOf: folder.appendingPathComponent("glucose-v2.json"))) }
         catch CocoaError.fileReadNoSuchFile {
             guard !required, !FileManager.default.fileExists(atPath: folder.appendingPathComponent("glucose-v2-initialised").path) else {
-                throw GlookoError.requestRejected("Saved glucose uploads are missing. Restore the outbox before continuing.")
+                throw GlookoError.requestRejected(LocalizedString("Loop's record of glucose sent to Glooko is missing. Restore its backup before continuing.", comment: "Glooko error: saved glucose uploads are missing"))
             }
             return GlucoseOutbox(historyStart: historyStart)
         }
@@ -318,7 +318,7 @@ public extension GlookoClient {
         // The cursor is update time, not measurement time. A day of margin also covers wall-clock offsets.
         let scan = await scan("cgm/egvs", since: Self.isoTimestamp(first.addingTimeInterval(-86400)))
         guard case .complete = scan.outcome else {
-            throw GlookoError.requestRejected("Stored glucose readback is incomplete (\(scan.outcome))")
+            throw GlookoError.requestRejected(String(format: LocalizedString("Couldn't read back all glucose from Glooko (%@)", comment: "Glooko error: the glucose check was incomplete. The parameter is a technical reason."), String(describing: scan.outcome)))
         }
         var stored: [String: [[String: Any]]] = [:]
         for row in scan.records where (row["softDeleted"] as? Bool) == false {
@@ -362,7 +362,7 @@ public extension GlookoClient {
     private func requireGlucoseSuccess(_ result: HTTPResult) throws {
         if [301, 302, 303, 307, 308, 401, 403, 421].contains(result.status) { throw GlookoError.authenticationRequired(result.status) }
         guard (200..<300).contains(result.status), result.contentType?.lowercased().contains("text/html") != true else {
-            throw GlookoError.requestRejected("Glooko glucose request failed (HTTP \(result.status))")
+            throw GlookoError.requestRejected(String(format: LocalizedString("Glooko's glucose request failed (HTTP %ld)", comment: "Glooko error: a glucose request failed. The parameter is the HTTP status code."), result.status))
         }
     }
 }

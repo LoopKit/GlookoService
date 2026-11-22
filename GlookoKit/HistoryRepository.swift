@@ -13,7 +13,7 @@ public extension GlookoClient {
         let result = try await get("/api/v2/users")
         if [301, 302, 303, 307, 308, 401, 403, 421].contains(result.status) { throw GlookoError.authenticationRequired(result.status) }
         guard result.status == 200 else {
-            throw GlookoError.requestRejected("Glooko account check failed (HTTP \(result.status)); it will be retried")
+            throw GlookoError.requestRejected(String(format: LocalizedString("Glooko's account check failed (HTTP %ld). Loop will try again.", comment: "Glooko error: the account check failed. The parameter is the HTTP status code."), result.status))
         }
         guard let obj = try? JSONSerialization.jsonObject(with: result.body) as? [String: Any],
               let users = obj["users"] as? [[String: Any]], users.count == 1,
@@ -39,9 +39,9 @@ public struct HistoryRepository {
         case missingHistory, accountMismatch, unownedLegacyHistory
         public var description: String {
             switch self {
-            case .missingHistory: return "The saved pump history is missing. Uploads are paused; restore its backup before continuing."
-            case .accountMismatch: return "The verified Glooko account does not match this history. Remove the service before choosing another account."
-            case .unownedLegacyHistory: return "Existing pump history has no verified owner. Restore the previous service account to migrate it."
+            case .missingHistory: return LocalizedString("Loop's saved pump history for Glooko is missing. Insulin isn't sent until its backup is restored.", comment: "Glooko error: saved pump history is missing")
+            case .accountMismatch: return LocalizedString("This Glooko account doesn't match the one Loop was sending to. Delete the Glooko service before using another account.", comment: "Glooko error: a different Glooko account signed in")
+            case .unownedLegacyHistory: return LocalizedString("Saved pump history has no confirmed Glooko account. Sign in to the account used before to move it across.", comment: "Glooko error: old history has no confirmed account")
             }
         }
     }

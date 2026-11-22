@@ -25,6 +25,7 @@ GlookoService is a reporting plugin for [Loop](https://loopkit.github.io/loopdoc
 - [The Glooko screen, section by section](#the-glooko-screen-section-by-section)
 - [Diagnostics and Check Glooko now](#diagnostics-and-check-glooko-now)
 - [Alerts](#alerts)
+- [Languages](#languages)
 - [How uploads work](#how-uploads-work)
 - [Insulin names and Loop attribution](#insulin-names-and-loop-attribution)
 - [When data appears](#when-data-appears)
@@ -142,15 +143,9 @@ The account email is shown underneath.
 - **Entries in Glooko:** confirmed entries for this account.
 - **Last send:** the result of the most recent batch, for example *1 of 1 insulin entries confirmed in Glooko*. This counts one batch, not the total.
 
-Insulin from the Pump Simulator or an unidentifiable pump is never sent. If insulin is on without a real pump, the section shows a warning and Loop raises an alert:
+Insulin from the Pump Simulator or an unidentifiable pump is never sent. Between pumps, before a pump is set up, or on a simulator, pump insulin is held quietly: the section says so in plain grey text, with no warning and no alert. Doses you log in Loop still send.
 
-<table>
-<tr><th>Insulin switched on without a real pump</th><th>The matching Loop alert</th></tr>
-<tr>
-<td><img src="Documentation/Screenshots/insulin-on.png" width="300" alt="Insulin section with the pump shown, zero counts and the warning that uploads are paused while a real pump source is unavailable"></td>
-<td><img src="Documentation/Screenshots/alert.png" width="300" alt="Loop alert titled Glooko uploads need review, explaining that insulin uploads are paused"></td>
-</tr>
-</table>
+<img src="Documentation/Screenshots/insulin-on.png" width="300" alt="Insulin switched on with the Pump Simulator: the section notes in grey that Loop isn't using a real pump, so there's no pump insulin to send">
 
 ### Glucose
 
@@ -171,12 +166,11 @@ Carbs you enter in Loop are always sent, soon after you save them. Carbs other a
 
 ### Sending
 
-<img src="Documentation/Screenshots/sending.png" width="300" alt="Carbs section followed by Sending: Send now, Use mobile data, Alert after 1 hour, and Send a test alert">
+<img src="Documentation/Screenshots/sending.png" width="300" alt="Sending: Send now, Use mobile data and Send a test alert, with a footer saying when Loop alerts">
 
 - **Send now:** sends everything that's ready, without waiting for the 15-minute cycle. It still respects settling times and source checks, and it retries carbs and glucose even when insulin is off or blocked.
 - **Use mobile data:** without it, sending waits for Wi-Fi.
-- **Alert after:** how long data may wait before Loop alerts you: 30 minutes, 1 hour (default), 2 hours or 4 hours.
-- **Send a test alert:** shows a sample Glooko alert, so you can check notifications work. It reports no real problem.
+- **Send a test alert:** only in builds with Loop's debug features on. It shows a sample Glooko alert, so you can check notifications work.
 
 ### Account, Help and Delete
 
@@ -231,15 +225,21 @@ The share button exports a diagnostic report. It contains health-data times, cou
 
 ## Alerts
 
-Loop alerts you when:
+Loop stores every alert, and other services such as Tidepool may upload them, so Glooko raises as few as it can. There are three:
 
-- the Glooko session needs you to sign in;
-- source history has paused, for example insulin with no real pump;
-- eligible data has waited longer than **Alert after**;
-- confirmation from Glooko is overdue;
-- Glooko has been refusing glucose files for longer than **Alert after**.
+| Alert | When | Level |
+|---|---|---|
+| **Sign in to Glooko** | The Glooko session needs you to sign in again | Time sensitive, like Tidepool's sign-in alert |
+| **Glooko is refusing some data** | Glooko still refuses some insulin entries or glucose readings after its hourly retry, about two hours after the first refusal | Active, so it waits out Focus modes |
+| **Nothing sent to Glooko for a day** | Data has been waiting, or storage won't load, and nothing has reached Glooko for 24 hours | Active |
 
-Settling data and streams you've switched off don't count as overdue. Alerts aren't repeated, and they're withdrawn when the problem clears. Background delivery depends on Loop, iOS and your notification settings. **Send a test alert** checks presentation only.
+Everything else shows only in the status screen. A stream that has waited over an hour says *Waiting to send since…* or *Glooko hasn't shown everything sent since…*, and the header reads **Sending is delayed**. Waiting for Loop's history, or for a pump, is shown in grey. Nothing is lost in any of these cases.
+
+Settling data and streams you've switched off don't count. Alerts aren't repeated, and they're withdrawn when the problem clears or the service is removed. Alerts raised by earlier versions are withdrawn the first time this version runs. Background delivery depends on Loop, iOS and your notification settings.
+
+## Languages
+
+Alerts, the settings and diagnostics screens, and the status and error messages they show use `LocalizedString(…, comment:)`, and dates follow the phone's language and region. The project sets `LOCALIZED_STRING_MACRO_NAMES` so Loop's Lokalise export (`xcodebuild -exportLocalizations`) finds them. No translations are included yet. These stay in English: the Diagnostics activity log and shared report, which are for support, and anything sent to Glooko, such as insulin names.
 
 ## How uploads work
 
@@ -362,7 +362,7 @@ Glooko [distinguishes device-delivered from manually entered insulin](https://su
 | Glooko missing from Add Service | Recheck the workspace project, the scheme's build target and plugin embedding |
 | **Sign in needed** | The session expired. Tap **Sign in** in the header. A saved password can't get past every account or sign-in challenge |
 | **Some data can't be sent** | Read the warning in the stream's section; Diagnostics shows the detail |
-| Insulin warning: *real pump source is unavailable* | Expected with the Pump Simulator or an unknown pump. Use a real pump for insulin. Carbs and glucose still work |
+| Insulin note: *Loop isn't using a real pump* | Expected between pumps, before setup and with the Pump Simulator. Pump insulin sends once a real pump is set up. Logged doses, carbs and glucose still work |
 | **Pump: Waiting for a pump** after relaunch | Check the host integration's restored-device snapshot. Don't disguise the source by changing a manufacturer string |
 | Signed in, but zero entries | Check **Sending history from**, settling times and the *history loaded* rows in Diagnostics, and whether there is any eligible delivery |
 | Diagnostics: *Loop history loaded: No* | The host must finish both queries, including their empty final callbacks. See the host integration guide |
