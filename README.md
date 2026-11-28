@@ -1,6 +1,6 @@
 # GlookoService — Loop → Glooko
 
-GlookoService is a reporting plugin for [Loop](https://loopkit.github.io/loopdocs/). It sends your **sensor glucose**, **delivered pump insulin** and **carbs** from Loop to an EU-hosted Glooko account, so they appear alongside the rest of your diabetes data in Glooko and for your clinic.
+GlookoService is a reporting plugin for [Loop](https://loopkit.github.io/loopdocs/). It sends your **sensor glucose**, **delivered pump insulin** and **carbs** from Loop to your Glooko account, so they appear alongside the rest of your diabetes data in Glooko and for your clinic.
 
 - **Reporting only.** It never delivers insulin, changes therapy settings or accepts remote commands.
 - **Checked, not assumed.** Every entry is read back from Glooko before Loop counts it as sent.
@@ -63,7 +63,7 @@ This repository builds a plugin, not a standalone app. It must be included in a 
 Requirements:
 
 - Loop, LoopKit and their dependencies from a matching **next-dev** workspace.
-- An EU-hosted Glooko account. There is no region selector. Other regions and two-step sign-in are not supported.
+- A Glooko account in the United States, Canada, Europe and UK, or Germany and France region. Two-step sign-in isn't supported.
 - A real pump that Loop can identify, for insulin reporting. A simulator is enough for the screens, carbs and the connection check.
 - iOS **17.6 or later**. The documented builds used Xcode **27.1**.
 
@@ -96,7 +96,9 @@ Once installed, **Glooko** appears under Loop **Settings → Services → Add Se
 
 Open **Settings → Add Service → Glooko** and work down the screen:
 
-1. **Glooko account:** enter the email and password you use for Glooko.
+1. **Glooko account:** choose the **Region** your account was created in, then enter the email and password you use for Glooko.
+   - Glooko keeps each region's accounts on separate servers, and the other regions refuse the sign-in as if the password were wrong. The region starts on the phone's region: United States for the US and its territories, Canada for Canada, and Europe and UK everywhere else.
+   - If Glooko refuses the sign-in, the message names the region tried. Loop also asks Glooko which region it lists the email in, sending only a SHA-256 hash of the address, and names that region when it's a different one. Glooko gave a made-up address the same Europe answer as a real European account, so a Europe answer is ignored. Loop never tries the password in another region.
 2. **Save password on this iPhone** (off by default). Off, Loop keeps only the Glooko session and asks you to sign in again when it expires. On, the password is kept in this iPhone's Keychain and used to sign in again for you.
 3. **What to send:**
    - **Insulin** is off by default for a new installation.
@@ -111,7 +113,7 @@ If you reconnect an account that still has local history, sending carries on fro
 <table>
 <tr><th>Account and what to send</th><th>Mobile data and sign in</th></tr>
 <tr>
-<td><img src="Documentation/Screenshots/setup.png" width="300" alt="Glooko sign-in with empty email and password fields, the Save password switch and Insulin and Glucose switches"></td>
+<td><img src="Documentation/Screenshots/setup.png" width="300" alt="Glooko sign-in with the Region picker set to Europe and UK, empty email and password fields, the Save password switch and Insulin and Glucose switches"></td>
 <td><img src="Documentation/Screenshots/setup-options.png" width="300" alt="Lower part of the Glooko sign-in screen: Use mobile data, Sign in and Cancel"></td>
 </tr>
 </table>
@@ -177,12 +179,13 @@ Carbs you enter in Loop are always sent, soon after you save them. Carbs other a
 <table>
 <tr><th>Account, Help and Delete</th><th>Delete choices</th></tr>
 <tr>
-<td><img src="Documentation/Screenshots/account.png" width="300" alt="Account section with Sending history from, Password saved on this iPhone, Forget saved password and Change account or sign-in options, then Help with diagnostics and the build"></td>
+<td><img src="Documentation/Screenshots/account.png" width="300" alt="Account section with Region, Sending history from, Password saved on this iPhone, Forget saved password and Change account or sign-in options, then Help with diagnostics and the build"></td>
 <td><img src="Documentation/Screenshots/delete.png" width="300" alt="Delete the Glooko service dialogue with Delete and keep local history, Delete and erase local data, and Cancel"></td>
 </tr>
 </table>
 
 **Account:**
+- **Region:** the Glooko servers this account signs in to and sends to. To change it, use **Change account or sign-in options**.
 - **Sending history from:** when reporting started for this account.
 - **Password:** *Saved on this iPhone* or *Not saved*. **Forget saved password** removes a saved one.
 - **Change account or sign-in options:** opens the sign-in screen to switch account or change the options. **Cancel** returns without changing anything.
@@ -381,7 +384,7 @@ Glooko [distinguishes device-delivered from manually entered insulin](https://su
 - Credentials are stored per account in the iOS Keychain. They are available after first unlock, kept on this device only and never synced through iCloud.
 - A saved password can be read by this app and sent to Glooko again to restore a session.
 - There is no registered OAuth client. Sign-in uses Glooko's patient-app session API.
-- A rejected password, account restrictions, two-step sign-in or a missing saved password all require you to sign in yourself.
+- A rejected password, the wrong region, account restrictions, two-step sign-in or a missing saved password all require you to sign in yourself.
 - Automatic password retries are rate-limited and shared between the insulin, glucose and carb senders.
 
 **Local storage:** upload history and diagnostics are kept in the app's protected, per-account storage. A new account gets separate history. If storage can't be read, Loop says so; confirmed history is never silently replaced with an empty queue.
@@ -406,7 +409,8 @@ Neither option touches data in Glooko or Loop's own records. Turning off **Send 
 - **Glucose CSV:** times are to the minute. Corrections, and repeated clock minutes with different offsets, can't be represented safely, so those readings are skipped and recorded rather than blocking the page. Values are sent to 0.01 mg/dL, and the originals stay in local storage.
 - **Glucose source label:** glucose shows as Abbott/CSV in Glooko, even for Dexcom. No route that keeps the native source has been found: the patient API's CGM PUT route returned "Not available".
 - **Not uploaded:** meal descriptions, insulin concentrations and catalogue medication links.
-- **Not supported:** other Glooko regions, two-step sign-in and a supported public OAuth write route.
+- **Regions:** each region's hosts are the ones Glooko's own web app for that region uses (`<region>.api.glooko.com`). Only Europe has been tested with a real account. United States, Canada and Germany and France sign-in and sending haven't been tested with real accounts yet.
+- **Not supported:** two-step sign-in and a supported public OAuth write route.
 
 Earlier versions sent insulin through a virtual Omnipod pump-file route. **The current service doesn't use that route,** and its file encoder, ingestion checks and repair code have been removed. What remains (`PumpHistoryLog`, `LegacyPumpHistory.swift`) only decodes old stored history so existing installations can migrate:
 

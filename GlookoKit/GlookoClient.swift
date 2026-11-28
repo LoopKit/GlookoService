@@ -1,7 +1,48 @@
 import Foundation
+import CryptoKit
 #if canImport(FoundationNetworking)
 import FoundationNetworking
 #endif
+
+/// Glooko keeps each account on one region's servers. Any other region refuses the sign-in as if the password were wrong.
+public enum GlookoRegion: String, CaseIterable, Codable, Sendable {
+    case unitedStates = "us", canada = "ca", europe = "eu", germanyFrance = "de-fr"
+
+    /// Europe keeps the hosts the service has always used. The other regions follow the same pattern.
+    public var servers: GlookoClient.Region {
+        switch self {
+        case .europe: return .init(signInHosts: ["eu.api.glooko.com", "global.api.glooko.com"], dataHost: "eu.api.glooko.com", id: self)
+        default:
+            let host = "\(rawValue).api.glooko.com"
+            return .init(signInHosts: [host], dataHost: host, id: self)
+        }
+    }
+
+    public var localizedName: String {
+        switch self {
+        case .unitedStates: return LocalizedString("United States", comment: "Glooko region: the United States servers")
+        case .canada: return LocalizedString("Canada", comment: "Glooko region: the Canadian servers")
+        case .europe: return LocalizedString("Europe and UK", comment: "Glooko region: the European and UK servers")
+        case .germanyFrance: return LocalizedString("Germany and France", comment: "Glooko region: the German and French servers")
+        }
+    }
+
+    /// The region to offer first, from the phone's region. Anywhere not listed starts on Europe, as before.
+    public static func suggested(forRegionCode code: String?) -> GlookoRegion {
+        switch code?.uppercased() {
+        case "US", "PR", "GU", "VI", "AS", "MP", "UM": return .unitedStates
+        case "CA": return .canada
+        default: return .europe
+        }
+    }
+
+    /// Reads a region from an `https://<region>.patient-api.glooko.com` address. Anything else is ignored.
+    init?(apiBase: String) {
+        guard let url = URLComponents(string: apiBase), url.scheme == "https", let host = url.host?.lowercased(),
+              host.hasSuffix(".patient-api.glooko.com") else { return nil }
+        self.init(rawValue: String(host.dropLast(".patient-api.glooko.com".count)))
+    }
+}
 
 /// Glooko's patient-app session API, as observed from Glooko iOS 6.17.2 traffic. It is undocumented, so every
 /// write is confirmed by reading it back.
@@ -10,8 +51,14 @@ public final class GlookoClient: @unchecked Sendable {
     public struct Region: Sendable {
         public var signInHosts: [String]
         public var dataHost: String
+        public var id: GlookoRegion?
+        /// Answers which region an email's account is in. It isn't region-specific.
+        public var lookupHost: String
+        public init(signInHosts: [String], dataHost: String, id: GlookoRegion? = nil, lookupHost: String = "global.api.glooko.com") {
+            self.signInHosts = signInHosts; self.dataHost = dataHost; self.id = id; self.lookupHost = lookupHost
+        }
         public static let eu = Region(signInHosts: ["eu.api.glooko.com", "global.api.glooko.com"],
-                                      dataHost: "eu.patient-api.glooko.com")
+                                      dataHost: "eu.patient-api.glooko.com", id: .europe)
     }
 
     public static let sessionCookieName = "_logbook-web_session"
@@ -90,11 +137,26 @@ public final class GlookoClient: @unchecked Sendable {
                 failures.append("\(host)\(path): HTTP \(result.status); authorised session not established")
                 // A credential/account rejection will not improve on another host or payload shape.
                 if [401, 403, 423, 429].contains(result.status) {
-                    throw GlookoError.credentialRejected(result.status)
+                    throw GlookoError.credentialRejected(result.status, region: region.id)
                 }
             }
         }
         throw GlookoError.signInFailed(failures)
+    }
+
+    /// Asks Glooko which region holds an email's account, sending only a SHA-256 hash of the address.
+    /// A hint, never a route. Glooko gives a made-up address the same Europe answer as a real European
+    /// account, so Europe says nothing and is never reported.
+    public func listedRegion(email: String) async -> GlookoRegion? {
+        let normalised = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let hash = SHA256.hash(data: Data(normalised.utf8)).map { String(format: "%02x", $0) }.joined()
+        guard let result = try? await send("GET", host: region.lookupHost, path: "/api/v2/users/region?emailHash=\(hash)",
+                                           body: nil, authenticated: false),
+              result.status == 200,
+              let object = try? JSONSerialization.jsonObject(with: result.body) as? [String: Any],
+              let base = (object["urls"] as? [String: Any])?["apiBase"] as? String else { return nil }
+        let listed = GlookoRegion(apiBase: base)
+        return listed == .europe ? nil : listed
     }
 
     // MARK: Requests
@@ -219,7 +281,9 @@ private final class RefuseRedirects: NSObject, URLSessionTaskDelegate, @unchecke
 
 public enum GlookoError: Error, CustomStringConvertible {
     case signInFailed([String]), twoFactorRequired, notSignedIn, badURL(String), invalidResource, invalidResponse
-    case authenticationRequired(Int), credentialRejected(Int), requestRejected(String), entriesRefused(status: Int, detail: String)
+    case authenticationRequired(Int), credentialRejected(Int, region: GlookoRegion?), requestRejected(String), entriesRefused(status: Int, detail: String)
+    /// Refused in the chosen region, and Glooko lists the email in another one.
+    case listedInAnotherRegion(tried: GlookoRegion, listed: GlookoRegion)
     public var description: String {
         switch self {
         case .signInFailed(let f): return LocalizedString("Sign-in failed:", comment: "Glooko error: heading before the reasons sign-in failed") + "\n  " + f.joined(separator: "\n  ")
@@ -229,8 +293,12 @@ public enum GlookoError: Error, CustomStringConvertible {
         case .invalidResource: return "Invalid Glooko resource name"
         case .invalidResponse: return LocalizedString("Glooko sent an unexpected response.", comment: "Glooko error: Glooko's reply couldn't be read")
         case .authenticationRequired: return LocalizedString("The Glooko session has expired. Sign in again.", comment: "Glooko error: the session expired")
-        case .credentialRejected(let status):
+        case .credentialRejected(let status, let region?):
+            return String(format: LocalizedString("Glooko's %1$@ servers refused the sign-in or restricted this account (HTTP %2$ld). Check the email, password and region, then sign in again.", comment: "Glooko error: sign-in refused. The parameters are the region name and the HTTP status code."), region.localizedName, status)
+        case .credentialRejected(let status, nil):
             return String(format: LocalizedString("Glooko refused the sign-in or restricted this account (HTTP %ld). Check the email and password, then sign in again.", comment: "Glooko error: sign-in refused. The parameter is the HTTP status code."), status)
+        case .listedInAnotherRegion(let tried, let listed):
+            return String(format: LocalizedString("Glooko's %1$@ servers refused the sign-in, and Glooko lists this email in the %2$@ region. Choose that region, then sign in again.", comment: "Glooko error: the account is in another region. The parameters are the region tried and the region Glooko lists."), tried.localizedName, listed.localizedName)
         case .requestRejected(let reason): return reason
         case .entriesRefused(let status, let detail): return String(format: LocalizedString("Glooko refused the insulin entries (HTTP %1$ld): %2$@", comment: "Glooko error: insulin refused. The parameters are the HTTP status code and Glooko's reason."), status, detail)
         }

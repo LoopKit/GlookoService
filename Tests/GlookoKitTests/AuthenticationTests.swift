@@ -88,7 +88,7 @@ final class AuthenticationTests: XCTestCase {
         for status in [401, 403, 423, 429] {
             let c = client { [secret] _, _ in (status, [:], Data("server echoed \(secret)".utf8)) }
             do { _ = try await c.signIn(email: "offline@example.test", password: secret); XCTFail("Expected rejection") }
-            catch GlookoError.credentialRejected(let actual) { XCTAssertEqual(actual, status) }
+            catch GlookoError.credentialRejected(let actual, _) { XCTAssertEqual(actual, status) }
             XCTAssertEqual(AuthenticationProtocol.count, 1)
             XCTAssertNil(c.sessionCookie); XCTAssertFalse(c.lastSignInDiagnostics.contains(secret))
         }
@@ -138,6 +138,92 @@ private final class AuthenticationProtocol: URLProtocol {
         while stream.hasBytesAvailable { let n = stream.read(&buffer, maxLength: buffer.count); if n <= 0 { break }; result.append(buffer, count: n) }
         return result
     }
+    override class func canInit(with request: URLRequest) -> Bool { request.url?.host?.hasSuffix("glooko.test") == true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        Self.lock.lock(); let handler = Self.handler!, index = Self.requests; Self.requests += 1; Self.lock.unlock()
+        do {
+            let (status, headers, data) = try handler(request, index)
+            client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: headers)!, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data); client?.urlProtocolDidFinishLoading(self)
+        } catch { client?.urlProtocol(self, didFailWithError: error) }
+    }
+    override func stopLoading() {}
+}
+
+final class RegionTests: XCTestCase {
+    private let secret = "synthetic-password-never-log"
+    private func client(_ handler: @escaping (URLRequest, Int) throws -> (Int, [String: String], Data)) -> GlookoClient {
+        RegionProtocol.configure(handler)
+        let config = URLSessionConfiguration.ephemeral; config.protocolClasses = [RegionProtocol.self]
+        return GlookoClient(region: .init(signInHosts: ["us.glooko.test"], dataHost: "us.glooko.test", id: .unitedStates,
+                                          lookupHost: "global.glooko.test"), configuration: config)
+    }
+
+    func testEuropeKeepsItsHostsAndEveryOtherRegionUsesItsOwnServers() {
+        XCTAssertEqual(GlookoRegion.europe.servers.signInHosts, ["eu.api.glooko.com", "global.api.glooko.com"])
+        XCTAssertEqual(GlookoRegion.europe.servers.dataHost, "eu.api.glooko.com")
+        XCTAssertEqual(GlookoRegion.unitedStates.servers.signInHosts, ["us.api.glooko.com"])
+        XCTAssertEqual(GlookoRegion.unitedStates.servers.dataHost, "us.api.glooko.com")
+        XCTAssertEqual(GlookoRegion.canada.servers.dataHost, "ca.api.glooko.com")
+        XCTAssertEqual(GlookoRegion.germanyFrance.servers.dataHost, "de-fr.api.glooko.com")
+        XCTAssertEqual(GlookoRegion.suggested(forRegionCode: "US"), .unitedStates)
+        XCTAssertEqual(GlookoRegion.suggested(forRegionCode: "pr"), .unitedStates)
+        XCTAssertEqual(GlookoRegion.suggested(forRegionCode: "CA"), .canada)
+        XCTAssertEqual(GlookoRegion.suggested(forRegionCode: "GB"), .europe)
+        XCTAssertEqual(GlookoRegion.suggested(forRegionCode: nil), .europe)
+    }
+
+    func testOnlyAGlookoPatientAPIAddressNamesARegion() {
+        XCTAssertEqual(GlookoRegion(apiBase: "https://us.patient-api.glooko.com"), .unitedStates)
+        XCTAssertEqual(GlookoRegion(apiBase: "https://de-fr.patient-api.glooko.com/"), .germanyFrance)
+        XCTAssertNil(GlookoRegion(apiBase: "http://us.patient-api.glooko.com"))
+        XCTAssertNil(GlookoRegion(apiBase: "https://us.patient-api.glooko.com.example.test"))
+        XCTAssertNil(GlookoRegion(apiBase: "https://au.patient-api.glooko.com"))
+        XCTAssertNil(GlookoRegion(apiBase: "https://us.api.glooko.com"))
+    }
+
+    func testARefusalNamesTheRegionAndTheLookupSendsOnlyAHash() async throws {
+        let c = client { request, index in
+            if index == 0 { return (401, ["Content-Type": "application/json"], Data("{}".utf8)) }
+            XCTAssertEqual(request.url?.host, "global.glooko.test")
+            XCTAssertEqual(request.url?.path, "/api/v2/users/region")
+            XCTAssertNil(request.value(forHTTPHeaderField: "Cookie"))
+            let query = try XCTUnwrap(request.url?.query)
+            // SHA-256 of "person@example.test", after trimming and lowercasing.
+            XCTAssertEqual(query, "emailHash=143b53b0840f6e1fcf8537a38513b59a9f326c72f577f17d1da67393eff1d413")
+            return (200, [:], Data(#"{"urls":{"apiBase":"https://ca.patient-api.glooko.com","webApp":"https://ca.my.glooko.com"}}"#.utf8))
+        }
+        do { _ = try await c.signIn(email: "person@example.test", password: secret); XCTFail("Expected rejection") }
+        catch GlookoError.credentialRejected(401, .unitedStates?) { }
+        XCTAssertEqual(RegionProtocol.count, 1, "A refused password is never tried again, in this region or another")
+        let listed = await c.listedRegion(email: "  Person@Example.TEST ")
+        XCTAssertEqual(listed, .canada)
+        let message = GlookoError.listedInAnotherRegion(tried: .unitedStates, listed: .europe).description
+        XCTAssertTrue(message.contains("United States") && message.contains("Europe and UK"))
+        XCTAssertTrue(GlookoError.credentialRejected(401, region: .canada).description.contains("Canada"))
+    }
+
+    func testAnUnreadableOrForeignLookupAnswerIsIgnored() async {
+        // Europe is also what Glooko answers for an address it doesn't know.
+        for body in ["not json", #"{"urls":{"apiBase":"https://evil.example.test"}}"#, #"{"urls":{}}"#,
+                     #"{"urls":{"apiBase":"https://eu.patient-api.glooko.com"}}"#] {
+            let c = client { _, _ in (200, [:], Data(body.utf8)) }
+            let listed = await c.listedRegion(email: "person@example.test")
+            XCTAssertNil(listed)
+        }
+        let failing = client { _, _ in (500, [:], Data(#"{"urls":{"apiBase":"https://us.patient-api.glooko.com"}}"#.utf8)) }
+        let listed = await failing.listedRegion(email: "person@example.test")
+        XCTAssertNil(listed)
+    }
+}
+
+private final class RegionProtocol: URLProtocol {
+    private static let lock = NSLock()
+    private static var handler: ((URLRequest, Int) throws -> (Int, [String: String], Data))?
+    private static var requests = 0
+    static var count: Int { lock.lock(); defer { lock.unlock() }; return requests }
+    static func configure(_ next: @escaping (URLRequest, Int) throws -> (Int, [String: String], Data)) { lock.lock(); defer { lock.unlock() }; handler = next; requests = 0 }
     override class func canInit(with request: URLRequest) -> Bool { request.url?.host?.hasSuffix("glooko.test") == true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {

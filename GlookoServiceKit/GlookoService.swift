@@ -136,7 +136,8 @@ public final class GlookoService: Service {
     /// Insulin entries Glooko refused on their own, tried again from these dates. Not saved: a restart finds them again.
     private var insulinHeld: [String: Date] = [:]
     private let insulinRefusalHold: TimeInterval = 60 * 60
-    public static let region = GlookoClient.Region(signInHosts: ["eu.api.glooko.com", "global.api.glooko.com"], dataHost: "eu.api.glooko.com")
+    /// The region the account was signed in to. State saved before regions existed was always Europe.
+    private var region: GlookoRegion = .europe
 
     private static var historyDirectory: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -155,6 +156,7 @@ public final class GlookoService: Service {
         insulinRepository = InsulinOutboxRepository(directory: Self.historyDirectory)
         storedEmail = rawState["email"] as? String
         accountID = rawState["accountID"] as? String
+        region = (rawState["region"] as? String).flatMap(GlookoRegion.init(rawValue:)) ?? .europe
         ownsLegacyCredentials = rawState["legacyCredentialsOwned"] as? Bool ?? (accountID == nil && storedEmail != nil)
         onboarded = rawState["isOnboarded"] as? Bool ?? false
         rememberPassword = rawState["rememberPassword"] as? Bool ?? onboarded
@@ -217,7 +219,7 @@ public final class GlookoService: Service {
         let cookie = (try? credentials.get(service)) ??
             (ownsLegacyCredentials ? try? credentials.get(Self.legacySessionService) : nil)
         if let cookie {
-            client = makeClient(cookie: cookie, cellular: allowCellular)
+            client = makeClient(cookie: cookie, cellular: allowCellular, region: region)
             if let client { observeRequests(client, generation: lifecycle) }
         }
     }
@@ -267,7 +269,7 @@ public final class GlookoService: Service {
             value["lastAutomaticAuthentication"] = lastAutomaticAuthentication
             value["syncHealth"] = try? JSONEncoder().encode(syncHealth)
             value["accountVerificationVersion"] = 1
-            value["email"] = storedEmail; value["accountID"] = accountID
+            value["email"] = storedEmail; value["accountID"] = accountID; value["region"] = region.rawValue
             value["legacyCredentialsOwned"] = ownsLegacyCredentials
             value["lastUploadAt"] = currentStatus.lastUploadAt; value["lastAttemptAt"] = currentStatus.lastAttemptAt
             value["lastError"] = currentStatus.lastError; value["uploadedThrough"] = currentStatus.uploadedThrough
@@ -297,15 +299,22 @@ public final class GlookoService: Service {
     }
 
     @discardableResult
-    public func signIn(email: String, password: String, historyStart: Date? = nil, rememberPassword: Bool = false, insulinEnabled: Bool = false, allowCellular: Bool = false, glucoseEnabled: Bool = true) async throws -> String {
+    public func signIn(email: String, password: String, region: GlookoRegion = .europe, historyStart: Date? = nil, rememberPassword: Bool = false, insulinEnabled: Bool = false, allowCellular: Bool = false, glucoseEnabled: Bool = true) async throws -> String {
         let request = UUID()
         let generation = try queue.sync { () throws -> UUID in
             guard !deleted else { throw CancellationError() }
             signInRequest = request
             return lifecycle
         }
-        let fresh = makeClient(cellular: allowCellular)
-        try await fresh.signIn(email: email, password: password)
+        let fresh = makeClient(cellular: allowCellular, region: region)
+        do { try await fresh.signIn(email: email, password: password) }
+        catch GlookoError.credentialRejected(401, let tried?) {
+            // An account in another region gets the same 401 as a wrong password, so say where Glooko lists it.
+            if let listed = await fresh.listedRegion(email: email), listed != tried {
+                throw GlookoError.listedInAnotherRegion(tried: tried, listed: listed)
+            }
+            throw GlookoError.credentialRejected(401, region: tried)
+        }
         let verified = try await fresh.verifiedAccount(expectedEmail: email)
         try Task.checkCancellation()
         try queue.sync {
@@ -322,7 +331,7 @@ public final class GlookoService: Service {
             try credentials.set(rememberPassword ? password : nil, service: Self.passwordService(verified.id))
             try credentials.set(fresh.sessionCookie, service: Self.sessionService(verified.id))
             removeOwnedLegacyCredentials()
-            history = owned; account = verified; accountID = verified.id; storedEmail = verified.email
+            history = owned; account = verified; accountID = verified.id; storedEmail = verified.email; self.region = region
             if carbs == nil { restoreCarbs(verified.id) }
             restoreDiagnostics(verified.id)
             if insulin == nil { restoreInsulin(verified.id) }
@@ -405,11 +414,12 @@ public final class GlookoService: Service {
         public var glucoseEnabled: Bool
         public var allowCellular: Bool
         public var authenticationRequired: String?
+        public var region: GlookoRegion
     }
     public var options: Options {
         queue.sync { .init(rememberPassword: rememberPassword, insulinEnabled: insulinEnabled, glucoseEnabled: glucoseEnabled,
             allowCellular: allowCellular,
-            authenticationRequired: syncHealth.authenticationRequired) }
+            authenticationRequired: syncHealth.authenticationRequired, region: region) }
     }
     public func configureUploads(insulin: Bool, cellular: Bool, glucose: Bool? = nil) {
         queue.sync {
@@ -417,7 +427,7 @@ public final class GlookoService: Service {
             cancelUploads(); lifecycle = UUID()
             insulinEnabled = insulin; allowCellular = cellular
             if let glucose { glucoseEnabled = glucose }
-            client = makeClient(cookie: cookie, cellular: allowCellular)
+            client = makeClient(cookie: cookie, cellular: allowCellular, region: region)
             if let client { observeRequests(client, generation: lifecycle) }
         }
         changed()
@@ -431,12 +441,12 @@ public final class GlookoService: Service {
         }
         changed()
     }
-    private func makeClient(cookie: String? = nil, cellular: Bool) -> GlookoClient {
+    private func makeClient(cookie: String? = nil, cellular: Bool, region: GlookoRegion) -> GlookoClient {
         let config = URLSessionConfiguration.ephemeral
         config.allowsCellularAccess = cellular
         config.allowsExpensiveNetworkAccess = cellular
         config.allowsConstrainedNetworkAccess = false
-        return GlookoClient(region: Self.region, sessionCookie: cookie, configuration: config)
+        return GlookoClient(region: region.servers, sessionCookie: cookie, configuration: config)
     }
 
     private func authenticatedClient(_ generation: UUID, replacing failed: GlookoClient? = nil) async throws -> GlookoClient {
@@ -483,7 +493,7 @@ public final class GlookoService: Service {
     /// Account identity is verified before every submission, including after restoring a stored cookie.
     private func establishClient(_ generation: UUID, renew: Bool = false) async throws -> GlookoClient {
         try check(generation)
-        let saved = queue.sync { (client, accountID, storedEmail, ownsLegacyCredentials, allowCellular) }
+        let saved = queue.sync { (client, accountID, storedEmail, ownsLegacyCredentials, allowCellular, region) }
         guard let email = saved.2 else { throw ServiceError.signInRequired }
         var fresh = saved.0
         var verified: GlookoAccount?
@@ -504,7 +514,7 @@ public final class GlookoService: Service {
             let password = (try? credentials.get(service)) ??
                 (saved.3 ? try? credentials.get(Self.legacyPasswordService) : nil)
             guard let password else { throw ServiceError.signInRequired }
-            let replacement = makeClient(cellular: saved.4)
+            let replacement = makeClient(cellular: saved.4, region: saved.5)
             observeRequests(replacement, generation: generation)
             try await replacement.signIn(email: email, password: password)
             verified = try await replacement.verifiedAccount(expectedID: saved.1, expectedEmail: saved.1 == nil ? email : nil)

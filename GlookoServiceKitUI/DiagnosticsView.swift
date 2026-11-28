@@ -18,7 +18,7 @@ import GlookoServiceKit
     }
     func export(build: String) -> String {
         refresh()
-        var lines = ["Loop → Glooko diagnostics", "Build: \(build)",
+        var lines = ["Loop → Glooko diagnostics", "Build: \(build)", "Region: \(service.options.region.rawValue)",
             "Generated: \(Date())",
             "Dose/settings queries drained: \(data.doseQueryDrained)/\(data.settingsQueryDrained)"]
         let encoder = JSONEncoder(); encoder.dateEncodingStrategy = .iso8601; encoder.outputFormatting = [.prettyPrinted, .sortedKeys]

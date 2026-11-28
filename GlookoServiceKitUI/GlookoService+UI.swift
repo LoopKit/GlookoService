@@ -38,12 +38,12 @@ final class GlookoServiceCoordinator: UINavigationController, ServiceOnboarding,
 
     private func signInController(isSetup: Bool) -> UIViewController {
         let model = SignInModel(email: service?.email ?? "", askForStart: isSetup, options: service?.options)
-        model.signIn = { [weak self, weak model] email, password, historyStart, remember, insulin, cellular, glucose in
+        model.signIn = { [weak self, weak model] email, password, region, historyStart, remember, insulin, cellular, glucose in
             guard let self else { throw CancellationError() }
             self.signInCancelled = false
             let candidate = self.service ?? GlookoService()
             self.pendingService = candidate
-            _ = try await candidate.signIn(email: email, password: password, historyStart: historyStart, rememberPassword: remember, insulinEnabled: insulin, allowCellular: cellular, glucoseEnabled: glucose)
+            _ = try await candidate.signIn(email: email, password: password, region: region, historyStart: historyStart, rememberPassword: remember, insulinEnabled: insulin, allowCellular: cellular, glucoseEnabled: glucose)
             try Task.checkCancellation()
             guard !self.signInCancelled else { throw CancellationError() }
             model?.finished = true
@@ -93,6 +93,7 @@ final class GlookoServiceCoordinator: UINavigationController, ServiceOnboarding,
 @MainActor final class SignInModel: ObservableObject {
     @Published var email: String
     @Published var password = ""
+    @Published var region: GlookoRegion
     @Published var busy = false
     @Published var error: String?
     @Published var historyStart = Date()
@@ -101,13 +102,14 @@ final class GlookoServiceCoordinator: UINavigationController, ServiceOnboarding,
     @Published var glucoseEnabled = true
     @Published var allowCellular = false
     let askForStart: Bool
-    var signIn: @MainActor (String, String, Date?, Bool, Bool, Bool, Bool) async throws -> Void = { _, _, _, _, _, _, _ in }
+    var signIn: @MainActor (String, String, GlookoRegion, Date?, Bool, Bool, Bool, Bool) async throws -> Void = { _, _, _, _, _, _, _, _ in }
     var cancelled: () -> Void = {}
     private var task: Task<Void, Never>?
     var finished = false
 
     init(email: String, askForStart: Bool, options: GlookoService.Options?) {
         self.email = email; self.askForStart = askForStart
+        region = options?.region ?? GlookoRegion.suggested(forRegionCode: Locale.current.region?.identifier)
         rememberPassword = options?.rememberPassword ?? false; insulinEnabled = options?.insulinEnabled ?? false
         allowCellular = options?.allowCellular ?? false; glucoseEnabled = options?.glucoseEnabled ?? true
     }
@@ -119,11 +121,12 @@ final class GlookoServiceCoordinator: UINavigationController, ServiceOnboarding,
         let action = signIn
         let email = self.email.trimmingCharacters(in: .whitespacesAndNewlines)
         let secret = password
+        let region = self.region
         let start = askForStart ? historyStart : nil
         let remember = rememberPassword, insulin = insulinEnabled, cellular = allowCellular, glucose = glucoseEnabled
         password = ""
         task = Task { [weak self] in
-            do { try await action(email, secret, start, remember, insulin, cellular, glucose) }
+            do { try await action(email, secret, region, start, remember, insulin, cellular, glucose) }
             catch { if !Task.isCancelled { self?.error = String(describing: error) } }
             self?.busy = false
             self?.task = nil
@@ -144,7 +147,10 @@ struct SignInView: View {
     @ObservedObject var model: SignInModel
     var body: some View {
         Form {
-            Section(header: Text(LocalizedString("Glooko account", comment: "Glooko settings: section header")), footer: Text(LocalizedString("Use the email address and password you sign in to Glooko with.", comment: "Glooko settings: section footer"))) {
+            Section(header: Text(LocalizedString("Glooko account", comment: "Glooko settings: section header")), footer: Text(LocalizedString("Use the email address and password you sign in to Glooko with. Glooko keeps each region's accounts on separate servers, so choose the region your account was created in.", comment: "Glooko settings: section footer"))) {
+                Picker(LocalizedString("Region", comment: "Glooko settings: picker title"), selection: $model.region) {
+                    ForEach(GlookoRegion.allCases, id: \.self) { Text($0.localizedName).tag($0) }
+                }.disabled(model.busy).accessibilityIdentifier("glooko-region")
                 TextField(LocalizedString("Email", comment: "Glooko settings: text field placeholder"), text: $model.email).textContentType(.username).keyboardType(.emailAddress)
                     .autocapitalization(.none).disableAutocorrection(true).disabled(model.busy)
                     .accessibilityIdentifier("glooko-email")
@@ -336,6 +342,7 @@ struct StatusView: View {
                 }
             }
             Section(header: Text(LocalizedString("Account", comment: "Glooko settings: section header"))) {
+                row(LocalizedString("Region", comment: "Glooko settings: row title"), model.options.region.localizedName)
                 row(LocalizedString("Sending history from", comment: "Glooko settings: row title"), text(model.snapshot.summary.historyStart))
                 row(LocalizedString("Password", comment: "Glooko settings: row title"), model.options.rememberPassword ? LocalizedString("Saved on this iPhone", comment: "Glooko settings: password row value") : LocalizedString("Not saved", comment: "Glooko settings: password row value"))
                 if model.options.rememberPassword { Button(LocalizedString("Forget saved password", comment: "Glooko settings: button title")) { model.forgetPassword() } }

@@ -447,6 +447,37 @@ final class ServiceUploadTests: XCTestCase {
         XCTAssertTrue(OfflineGlooko.insulinRecords.isEmpty)
     }
 
+    /// Glooko keeps each region's accounts apart. Everything goes to the chosen region, and a refused
+    /// sign-in elsewhere never moves the service or tries the password in another region.
+    func testARegionSendsEverythingToItsOwnServersAndARefusedSignInElsewhereChangesNothing() async throws {
+        let service = GlookoService(); services.append(service)
+        _ = try await service.signIn(email: "offline@example.test", password: "invented", region: .unitedStates,
+                                     historyStart: Date(timeIntervalSince1970: 0), rememberPassword: true, insulinEnabled: true, allowCellular: true)
+        try await stage(carb(20), in: service)
+        try await eventually { OfflineGlooko.foodWriteCount == 1 && service.summary.pendingCarbs == 0 }
+        XCTAssertEqual(Set(OfflineGlooko.requestHosts), ["us.api.glooko.com"])
+        XCTAssertEqual(service.options.region, .unitedStates)
+        XCTAssertEqual(GlookoService(rawState: service.rawState)?.options.region, .unitedStates)
+        var older = service.rawState; older["region"] = nil
+        XCTAssertEqual(GlookoService(rawState: older)?.options.region, .europe, "State from before regions was always Europe")
+
+        OfflineGlooko.reset(accountID: accountID)
+        OfflineGlooko.expireSessionAndRejectPassword()
+        OfflineGlooko.listRegion("https://us.patient-api.glooko.com")
+        do { _ = try await service.signIn(email: "offline@example.test", password: "invented", region: .canada); XCTFail("Expected refusal") }
+        catch GlookoError.listedInAnotherRegion(.canada, .unitedStates) { }
+        // Uploads still running for the United States account may also appear; nothing else may.
+        let elsewhere = OfflineGlooko.requestHosts.filter { $0 != "us.api.glooko.com" }
+        XCTAssertEqual(elsewhere, ["ca.api.glooko.com", "global.api.glooko.com"], "One sign-in in Canada, then only the lookup")
+        XCTAssertEqual(service.options.region, .unitedStates)
+
+        OfflineGlooko.reset(accountID: accountID)
+        OfflineGlooko.expireSessionAndRejectPassword()
+        do { _ = try await service.signIn(email: "offline@example.test", password: "invented", region: .canada); XCTFail("Expected refusal") }
+        catch GlookoError.credentialRejected(401, .canada?) { }
+        XCTAssertEqual(service.options.region, .unitedStates)
+    }
+
     func testAnEditDuringSubmissionIsDrainedAndReadbackUsesRecentUpdateTime() async throws {
         let service = try await signedIn()
         OfflineGlooko.hold("PUT /api/v2/foods")
@@ -755,10 +786,15 @@ private final class OfflineGlooko: URLProtocol {
     private static var refuseSharedBasal = false
     private static var glucoseGraphHidden = false
     private static var accountStatus = 200
+    private static var hosts: [String] = []
+    private static var listedRegionBase: String?
     private var stopped = false
     private static func access<T>(_ action: () -> T) -> T { lock.lock(); defer { lock.unlock() }; return action() }
 
-    static func reset(accountID: String) { access { account = accountID; rejectCredentials = false; signIns = 0; foods = [:]; writes = 0; failWrite = false; heldKey = nil; held = nil; since = nil; insulins = [:]; cancellations = 0; glucose = [:]; glucoseWrites = 0; failGlucoseWrite = false; rejectGlucoseFile = false; refusedInsulinUnits = nil; refuseSharedBasal = false; glucoseGraphHidden = false; accountStatus = 200 } }
+    static func reset(accountID: String) { access { account = accountID; rejectCredentials = false; signIns = 0; foods = [:]; writes = 0; failWrite = false; heldKey = nil; held = nil; since = nil; insulins = [:]; cancellations = 0; glucose = [:]; glucoseWrites = 0; failGlucoseWrite = false; rejectGlucoseFile = false; refusedInsulinUnits = nil; refuseSharedBasal = false; glucoseGraphHidden = false; accountStatus = 200; hosts = []; listedRegionBase = nil } }
+    /// Every host asked, in order.
+    static var requestHosts: [String] { access { hosts } }
+    static func listRegion(_ apiBase: String?) { access { listedRegionBase = apiBase } }
     static func setAccountStatus(_ status: Int) { access { accountStatus = status } }
     static var glucoseWriteCount: Int { access { glucoseWrites } }
     static var glucoseValues: [Int] { access { glucose.values.compactMap { $0["glucoseValue"] as? Int } } }
@@ -791,6 +827,7 @@ private final class OfflineGlooko: URLProtocol {
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
         let key = "\(request.httpMethod ?? "GET") \(request.url!.path)"
+        Self.access { Self.hosts.append(request.url!.host ?? "") }
         if Self.access({ if Self.heldKey == key { Self.held = self; return true }; return false }) { return }
         reply()
     }
@@ -811,7 +848,8 @@ private final class OfflineGlooko: URLProtocol {
         date.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
         var headers = ["Content-Type": "application/json", "Date": date.string(from: Date())]
         Self.access {
-            if path.contains("sign_in") { Self.signIns += 1; if Self.rejectCredentials { status = 401 } else { headers["Set-Cookie"] = "_logbook-web_session=invented; Path=/; Secure" } }
+            if path == "/api/v2/users/region" { payload = ["urls": ["apiBase": Self.listedRegionBase ?? "https://eu.patient-api.glooko.com"]] }
+            else if path.contains("sign_in") { Self.signIns += 1; if Self.rejectCredentials { status = 401 } else { headers["Set-Cookie"] = "_logbook-web_session=invented; Path=/; Secure" } }
             else if path == "/api/v2/users", Self.rejectCredentials { status = 401 }
             else if path == "/api/v2/users", Self.accountStatus != 200 { status = Self.accountStatus }
             else if path == "/api/v2/users" { payload = ["users": [["guid": Self.account, "email": "offline@example.test", "softDeleted": false]]] }
