@@ -377,6 +377,7 @@ public extension GlookoClient {
         try Task.checkCancellation()
         if [301, 302, 303, 307, 308, 401, 403, 421].contains(result.status) { throw GlookoError.authenticationRequired(result.status) }
         guard (200..<300).contains(result.status) else {
+            GlookoLog.error("insulin", "Glooko refused \(entries.count) entries (HTTP \(result.status))")
             throw GlookoError.entriesRefused(status: result.status, detail: Self.redact(result.text.prefix(300)))
         }
         if let serverDate = result.serverDate {
@@ -388,7 +389,10 @@ public extension GlookoClient {
         try Task.checkCancellation()
         let scan = await scan("insulins", since: Self.isoTimestamp(readbackFrom))
         try Task.checkCancellation()
-        guard case .complete = scan.outcome else { return ([], [], "Insulin sent; Glooko readback incomplete (\(scan.outcome))") }
+        guard case .complete = scan.outcome else {
+            GlookoLog.error("insulin", "Sent \(entries.count) entries, but reading them back didn't finish: \(GlookoClient.redact("\(scan.outcome)"))")
+            return ([], [], "Insulin sent; Glooko readback incomplete (\(scan.outcome))")
+        }
         var confirmed = entries.filter { Self.matches($0, scan.match(guid: $0.guid), timeZone: timeZone) }
         var heldDeleted = entries.filter { !$0.deleted && scan.match(guid: $0.guid).0 == .foundDeleted }
         // An upsert that changes nothing (such as deleting an already deleted entry) keeps its old update time,

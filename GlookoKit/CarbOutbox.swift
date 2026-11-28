@@ -199,7 +199,10 @@ public extension GlookoClient {
         try Task.checkCancellation()
         let scan = await scan("foods", since: Self.isoTimestamp(readbackFrom))
         try Task.checkCancellation()
-        guard case .complete = scan.outcome else { return ([], "Carbs sent; Glooko readback incomplete (\(scan.outcome))") }
+        guard case .complete = scan.outcome else {
+            GlookoLog.error("carbs", "Sent \(carbs.count) carb entries, but reading them back didn't finish: \(GlookoClient.redact("\(scan.outcome)"))")
+            return ([], "Carbs sent; Glooko readback incomplete (\(scan.outcome))")
+        }
         func matches(_ carb: SourceCarb, in scan: SyncScan) -> Bool {
             let wall = WallClock(timeZone: carb.utcOffset.flatMap(TimeZone.init(secondsFromGMT:)) ?? timeZone)
             let (outcome, record) = scan.match(guid: carb.guids.food)

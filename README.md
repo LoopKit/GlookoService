@@ -226,6 +226,16 @@ Read the counts, not just the tick. *All insulin sent by Loop matches Glooko* wi
 
 The share button exports a diagnostic report. It contains health-data times, counts and errors, so check it before you share it.
 
+### Detailed log
+
+GlookoService also keeps a detailed log while Loop runs. It records each step of signing in, every request and its result, Glooko's answer to any request that fails, account checks, uploads and alerts. Email addresses are masked, and passwords, session cookies, request contents and successful answers are never logged.
+
+- **Sign-in fails:** tap **Share sign-in log** under the error, even during first setup.
+- **After sign-in:** the Diagnostics share button adds the log to the report.
+- **With Xcode or Console:** every line also goes to the system log, subsystem `com.loopkit.GlookoService`, and starts with `Glooko`.
+
+The log is kept in memory only, so share it before quitting Loop.
+
 ## Alerts
 
 Loop stores every alert, and other services such as Tidepool may upload them, so Glooko raises as few as it can. There are three:
@@ -242,7 +252,7 @@ Settling data and streams you've switched off don't count. Alerts aren't repeate
 
 ## Languages
 
-Alerts, the settings and diagnostics screens, and the status and error messages they show use `LocalizedString(…, comment:)`, and dates follow the phone's language and region. The project sets `LOCALIZED_STRING_MACRO_NAMES` so Loop's Lokalise export (`xcodebuild -exportLocalizations`) finds them. No translations are included yet. These stay in English: the Diagnostics activity log and shared report, which are for support, and anything sent to Glooko, such as insulin names.
+Alerts, the settings and diagnostics screens, and the status and error messages they show use `LocalizedString(…, comment:)`, and dates follow the phone's language and region. The project sets `LOCALIZED_STRING_MACRO_NAMES` so Loop's Lokalise export (`xcodebuild -exportLocalizations`) finds them. No translations are included yet. These stay in English: the Diagnostics activity log, the detailed log and the shared report, which are for support, and anything sent to Glooko, such as insulin names.
 
 ## How uploads work
 
@@ -363,6 +373,7 @@ Glooko [distinguishes device-delivered from manually entered insulin](https://su
 | What you see | What it means and what to do |
 |---|---|
 | Glooko missing from Add Service | Recheck the workspace project, the scheme's build target and plugin embedding |
+| Sign-in refused | Check the region, email and password. Tap **Share sign-in log** under the error: it shows Glooko's own reason |
 | **Sign in needed** | The session expired. Tap **Sign in** in the header. A saved password can't get past every account or sign-in challenge |
 | **Some data can't be sent** | Read the warning in the stream's section; Diagnostics shows the detail |
 | Insulin note: *Loop isn't using a real pump* | Expected between pumps, before setup and with the Pump Simulator. Pump insulin sends once a real pump is set up. Logged doses, carbs and glucose still work |

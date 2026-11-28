@@ -148,6 +148,7 @@ public final class GlookoService: Service {
         repository = HistoryRepository(directory: Self.historyDirectory)
         carbRepository = CarbOutboxRepository(directory: Self.historyDirectory)
         insulinRepository = InsulinOutboxRepository(directory: Self.historyDirectory)
+        GlookoLog.info("service", "New Glooko service created for sign-in")
     }
 
     public init?(rawState: RawStateValue) {
@@ -222,6 +223,8 @@ public final class GlookoService: Service {
             client = makeClient(cookie: cookie, cellular: allowCellular, region: region)
             if let client { observeRequests(client, generation: lifecycle) }
         }
+        GlookoLog.info("service", "Restored: onboarded \(onboarded), region \(region.rawValue) (saved value \(rawState["region"] as? String ?? "none")), account ID \(accountID != nil ? "saved" : "none"), email \(storedEmail.map(GlookoLog.maskedEmail) ?? "none"), session cookie \(cookie != nil ? "saved" : "none"), remember password \(rememberPassword), insulin \(insulinEnabled), glucose \(glucoseEnabled), mobile data \(allowCellular), sign-in needed: \(syncHealth.authenticationRequired.map { GlookoClient.redact($0) } ?? "no")" +
+            (storageError.map { ", storage error: \(GlookoClient.redact($0))" } ?? ""))
     }
 
     public var email: String? { queue.sync { storedEmail } }
@@ -306,24 +309,38 @@ public final class GlookoService: Service {
             signInRequest = request
             return lifecycle
         }
+        GlookoLog.info("service", "Sign-in requested: region \(region.rawValue), email \(GlookoLog.maskedEmail(email)), history from \(historyStart.map(GlookoClient.isoTimestamp) ?? "unchanged"), remember password \(rememberPassword), insulin \(insulinEnabled), glucose \(glucoseEnabled), mobile data \(allowCellular), existing account \(queue.sync { accountID != nil }), onboarded \(queue.sync { onboarded })")
         let fresh = makeClient(cellular: allowCellular, region: region)
-        do { try await fresh.signIn(email: email, password: password) }
-        catch GlookoError.credentialRejected(401, let tried?) {
-            // An account in another region gets the same 401 as a wrong password, so say where Glooko lists it.
-            if let listed = await fresh.listedRegion(email: email), listed != tried {
-                throw GlookoError.listedInAnotherRegion(tried: tried, listed: listed)
+        let verified: GlookoAccount
+        do {
+            do { try await fresh.signIn(email: email, password: password) }
+            catch GlookoError.credentialRejected(401, let tried?) {
+                // An account in another region gets the same 401 as a wrong password, so say where Glooko lists it.
+                if let listed = await fresh.listedRegion(email: email), listed != tried {
+                    throw GlookoError.listedInAnotherRegion(tried: tried, listed: listed)
+                }
+                throw GlookoError.credentialRejected(401, region: tried)
             }
-            throw GlookoError.credentialRejected(401, region: tried)
+            verified = try await fresh.verifiedAccount(expectedEmail: email)
+        } catch {
+            GlookoLog.error("service", "Sign-in failed: \(Self.logDescription(error))")
+            throw error
         }
-        let verified = try await fresh.verifiedAccount(expectedEmail: email)
         try Task.checkCancellation()
         try queue.sync {
-            guard !deleted, lifecycle == generation, signInRequest == request else { throw CancellationError() }
-            if let accountID, accountID != verified.id { throw HistoryRepository.Failure.accountMismatch }
-            if accountID == nil, onboarded, storedEmail?.caseInsensitiveCompare(verified.email) != .orderedSame {
+            guard !deleted, lifecycle == generation, signInRequest == request else {
+                GlookoLog.info("service", "Sign-in finished after it was cancelled or replaced; ignoring it")
+                throw CancellationError()
+            }
+            if let accountID, accountID != verified.id {
+                GlookoLog.error("service", "Sign-in refused locally: this is a different account from the one Loop was sending to")
                 throw HistoryRepository.Failure.accountMismatch
             }
-            if let storageError { throw ServiceError.blocked(storageError) }
+            if accountID == nil, onboarded, storedEmail?.caseInsensitiveCompare(verified.email) != .orderedSame {
+                GlookoLog.error("service", "Sign-in refused locally: the email differs from the saved one")
+                throw HistoryRepository.Failure.accountMismatch
+            }
+            if let storageError { GlookoLog.error("service", "Sign-in blocked by storage: \(GlookoClient.redact(storageError))"); throw ServiceError.blocked(storageError) }
             var owned = try repository.bind(verified, legacyEmail: onboarded ? storedEmail : nil)
             if let data = owned.reportingContextData { contexts = try JSONDecoder().decode([ReportingContext].self, from: data) }
             if owned.records.isEmpty && owned.pending.isEmpty && owned.unclassified.isEmpty { owned.historyStart = historyStart ?? Date() }
@@ -346,12 +363,18 @@ public final class GlookoService: Service {
             observeRequests(fresh, generation: lifecycle)
             client = fresh; onboarded = true; signInRequest = nil; currentStatus.lastError = nil
         }
+        GlookoLog.info("service", "Signed in and saved: region \(region.rawValue), account key \(verified.storageKey.prefix(8)); starting the first send")
         changed()
         Task { await uploadIfNeeded(force: true) }
         return verified.email
     }
 
-    public func cancelSignIn() { queue.sync { signInRequest = nil } }
+    /// An error as text that is safe to log, with its type so similar messages can be told apart.
+    static func logDescription(_ error: Error) -> String {
+        "\(type(of: error)): \(GlookoClient.redact(String(describing: error)))"
+    }
+
+    public func cancelSignIn() { GlookoLog.info("service", "Sign-in cancelled"); queue.sync { signInRequest = nil } }
 
     /// Disconnect keeps local history for reconnection. The UI offers a separate explicit erase action.
     public func completeDelete() {
@@ -360,6 +383,7 @@ public final class GlookoService: Service {
     }
 
     public func removeService(eraseLocalData: Bool) throws {
+        GlookoLog.info("service", "Removing the Glooko service; erase local data \(eraseLocalData)")
         let keys = try queue.sync { () throws -> Set<String> in
             var keys = Set<String>()
             if let accountID { keys.formUnion([Self.passwordService(accountID), Self.sessionService(accountID)]) }
@@ -422,6 +446,7 @@ public final class GlookoService: Service {
             authenticationRequired: syncHealth.authenticationRequired, region: region) }
     }
     public func configureUploads(insulin: Bool, cellular: Bool, glucose: Bool? = nil) {
+        GlookoLog.info("service", "Options changed: insulin \(insulin), mobile data \(cellular), glucose \(glucose.map { "\($0)" } ?? "unchanged")")
         queue.sync {
             let cookie = client?.sessionCookie
             cancelUploads(); lifecycle = UUID()
@@ -434,6 +459,7 @@ public final class GlookoService: Service {
         Task { await uploadIfNeeded(force: true) }
     }
     public func stopRememberingPassword() throws {
+        GlookoLog.info("service", "Forgetting the saved password")
         try queue.sync {
             if let accountID { try credentials.remove(Self.passwordService(accountID)) }
             if ownsLegacyCredentials { try credentials.remove(Self.legacyPasswordService) }
@@ -452,7 +478,10 @@ public final class GlookoService: Service {
     private func authenticatedClient(_ generation: UUID, replacing failed: GlookoClient? = nil) async throws -> GlookoClient {
         try check(generation)
         let owned = try queue.sync { () throws -> (Task<GlookoClient, Error>, UUID) in
-            if syncHealth.authenticationRequired != nil { throw ServiceError.signInRequired }
+            if let required = syncHealth.authenticationRequired {
+                GlookoLog.info("auth", "Not contacting Glooko until the user signs in again: \(GlookoClient.redact(required))")
+                throw ServiceError.signInRequired
+            }
             if let task = authenticationTask, let id = authenticationID { return (task, id) }
             let id = UUID(), renew = failed != nil && failed === client
             let task = Task<GlookoClient, Error> { [weak self] in
@@ -474,6 +503,7 @@ public final class GlookoService: Service {
             }
             return result
         } catch {
+            GlookoLog.error("auth", "Couldn't get a signed-in connection: \(Self.logDescription(error))")
             var reason: String?
             switch error {
             case GlookoError.credentialRejected: reason = GlookoClient.errorDescription(error)
@@ -483,6 +513,7 @@ public final class GlookoService: Service {
             default: break
             }
             if let reason {
+                GlookoLog.error("auth", "Asking the user to sign in again: \(GlookoClient.redact(reason))")
                 queue.sync { if lifecycle == generation, !deleted { syncHealth.authenticationRequired = reason; client = nil } }
                 changed()
             }
@@ -494,18 +525,20 @@ public final class GlookoService: Service {
     private func establishClient(_ generation: UUID, renew: Bool = false) async throws -> GlookoClient {
         try check(generation)
         let saved = queue.sync { (client, accountID, storedEmail, ownsLegacyCredentials, allowCellular, region) }
-        guard let email = saved.2 else { throw ServiceError.signInRequired }
+        guard let email = saved.2 else { GlookoLog.error("auth", "No saved email, so Loop can't sign in by itself"); throw ServiceError.signInRequired }
         var fresh = saved.0
         var verified: GlookoAccount?
+        GlookoLog.info("auth", "Preparing a connection to region \(saved.5.rawValue): saved session \(fresh != nil), renew \(renew)")
         if !renew, let existing = fresh {
             do { verified = try await existing.verifiedAccount(expectedID: saved.1, expectedEmail: saved.1 == nil ? email : nil) }
-            catch GlookoError.authenticationRequired { fresh = nil }
-            catch GlookoError.notSignedIn { fresh = nil }
+            catch GlookoError.authenticationRequired(let status) { GlookoLog.info("auth", "Saved session ended (HTTP \(status))"); fresh = nil }
+            catch GlookoError.notSignedIn { GlookoLog.info("auth", "No saved session"); fresh = nil }
         } else { fresh = nil }
         if fresh == nil {
             try queue.sync {
-                guard rememberPassword else { throw ServiceError.signInRequired }
+                guard rememberPassword else { GlookoLog.error("auth", "Session needs renewing and no password is saved"); throw ServiceError.signInRequired }
                 if let last = lastAutomaticAuthentication, Date().timeIntervalSince(last) < 300 {
+                    GlookoLog.info("auth", "Last automatic sign-in was \(Int(Date().timeIntervalSince(last))) s ago; waiting 5 minutes between tries")
                     throw ServiceError.blocked(LocalizedString("Loop tried to sign in again a few minutes ago and is waiting before the next try. Tap Sign in to try now.", comment: "Glooko error: automatic sign-in is waiting"))
                 }
                 lastAutomaticAuthentication = Date()
@@ -513,7 +546,8 @@ public final class GlookoService: Service {
             let service = saved.1.map(Self.passwordService) ?? Self.legacyPasswordService
             let password = (try? credentials.get(service)) ??
                 (saved.3 ? try? credentials.get(Self.legacyPasswordService) : nil)
-            guard let password else { throw ServiceError.signInRequired }
+            guard let password else { GlookoLog.error("auth", "The saved password couldn't be read from the Keychain"); throw ServiceError.signInRequired }
+            GlookoLog.info("auth", "Signing in again with the saved password")
             let replacement = makeClient(cellular: saved.4, region: saved.5)
             observeRequests(replacement, generation: generation)
             try await replacement.signIn(email: email, password: password)
@@ -546,6 +580,7 @@ public final class GlookoService: Service {
             removeOwnedLegacyCredentials()
             account = verified; storedEmail = verified.email; client = fresh; syncHealth.lastAccountVerified = Date()
         }
+        GlookoLog.info("auth", "Connection ready")
         return fresh
     }
 
@@ -607,7 +642,8 @@ public final class GlookoService: Service {
                 try reconcileInsulin()
                 return insulin?.due.isEmpty == false
             }
-            guard needsSubmission else { return }
+            guard needsSubmission else { GlookoLog.info("insulin", "Nothing due"); return }
+            GlookoLog.info("insulin", "\(queue.sync { insulin?.due.count ?? 0 }) entries due; force \(force)")
             var transport = try await authenticatedClient(generation)
             do { try await migrateInsulinClocks(transport, generation: generation) }
             catch GlookoError.authenticationRequired {
@@ -686,9 +722,9 @@ public final class GlookoService: Service {
                 changed()
                 if !progressed { return }
             }
-        } catch is CancellationError { }
+        } catch is CancellationError { GlookoLog.info("insulin", "Send stopped: cancelled") }
         // A normal hold, shown by the status screen. Not an error.
-        catch ServiceError.waiting { }
+        catch ServiceError.waiting(let reason) { GlookoLog.info("insulin", "Not sending yet: \(reason)") }
         catch {
             queue.sync { if lifecycle == generation && !deleted { currentStatus.lastError = GlookoClient.errorDescription(error); recordDiagnostic("insulin error", GlookoClient.errorDescription(error)) } }
         }
@@ -848,6 +884,7 @@ public final class GlookoService: Service {
             changed()
         }
         do {
+            GlookoLog.info("carbs", "\(queue.sync { carbs?.due.count ?? 0 }) carb entries due")
             var transport = try await authenticatedClient(generation)
             do { try await migrateCarbClocks(transport, generation: generation) }
             catch GlookoError.authenticationRequired {
@@ -1011,6 +1048,7 @@ public final class GlookoService: Service {
             changed()
         }
         do {
+            GlookoLog.info("glucose", "\(queue.sync { glucose?.due.count ?? 0 }) readings due")
             var transport = try await authenticatedClient(generation)
             while true {
                 try check(generation)
@@ -1098,6 +1136,9 @@ public final class GlookoService: Service {
                                                     canDeliver: serviceDelegate != nil)
             scheduleHealthCheck()
             return delivery
+        }
+        if !evaluation.issue.isEmpty || !evaluation.retract.isEmpty {
+            GlookoLog.info("alerts", "Issuing \(evaluation.issue.map(\.rawValue).sorted().joined(separator: ",")); retracting \(evaluation.retract.sorted().joined(separator: ","))")
         }
         guard let issuer = serviceDelegate else { return }
         // One task keeps this evaluation's retractions ahead of its issues.
@@ -1189,6 +1230,10 @@ public final class GlookoService: Service {
     }
 
     private func recordDiagnostic(_ category: String, _ message: String) {
+        // Requests are already logged in full by the client.
+        if category != "HTTP" {
+            if category.contains("error") { GlookoLog.error(category, GlookoClient.redact(message)) } else { GlookoLog.info(category, GlookoClient.redact(message)) }
+        }
         guard !deleted else { return }
         diagnosticState.record(.init(category: category, message: message))
         guard let accountID, diagnosticPersistenceAvailable else { return }
@@ -1350,10 +1395,12 @@ extension GlookoService: RemoteDataService {
                 })
                 try saveCarbs(outbox)
                 carbs = outbox
+                GlookoLog.info("source", "Carb callback: \(created.count) created, \(updated.count) updated, \(deleted.count) deleted; \(source.count) entered in Loop")
             }
             changed()
             Task { await sendCarbs() }
         } catch {
+            GlookoLog.error("source", "Carb callback failed: \(Self.logDescription(error))")
             queue.sync { currentStatus.carbError = String(format: LocalizedString("Couldn't save carbs for Glooko: %@", comment: "Glooko error: carbs couldn't be saved. The parameter is the error."), GlookoClient.errorDescription(error)) }
             changed(); throw error
         }

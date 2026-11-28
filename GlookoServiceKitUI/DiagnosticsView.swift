@@ -30,6 +30,7 @@ import GlookoServiceKit
             lines.append("Error: " + GlookoClient.redact(error))
         }
         lines += data.state.events.map { "\($0.date) [\($0.category)] \($0.message)" }
+        lines += ["", GlookoLog.export(header: GlookoServiceCoordinator.environment)]
         return lines.joined(separator: "\n")
     }
 }
@@ -106,7 +107,7 @@ struct DiagnosticsView: View {
                     Text(LocalizedString("Open the Daily log for insulin and food entries. Glucose appears as Abbott/CSV data.", comment: "Glooko diagnostics: explanatory text"))
                     if let report = model.data.state.lastInspection { ForEach(report.reportWarnings, id: \.self) { GlookoWarning(text: $0) } }
                 }
-                Section(header: Text(LocalizedString("Recent activity", comment: "Glooko diagnostics: section header")), footer: Text(LocalizedString("Keeps the last 250 events for up to 48 hours. Requests record only the address, result, time taken and size, never their contents.", comment: "Glooko diagnostics: section footer"))) {
+                Section(header: Text(LocalizedString("Recent activity", comment: "Glooko diagnostics: section header")), footer: Text(LocalizedString("Keeps the last 250 events for up to 48 hours. Requests record only the address, result, time taken and size, never their contents. The shared report also includes a detailed log of this session, with Glooko's answers to failed requests and email addresses masked.", comment: "Glooko diagnostics: section footer"))) {
                     if let error = model.data.storageError { GlookoWarning(text: error) }
                     if model.data.state.events.isEmpty { Text(LocalizedString("Activity will appear as Loop receives data or contacts Glooko.", comment: "Glooko diagnostics: explanatory text")).foregroundColor(.secondary) }
                     ForEach(model.data.state.events.reversed()) { event in

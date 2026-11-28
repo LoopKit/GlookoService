@@ -9,6 +9,27 @@ final class AuthenticationTests: XCTestCase {
         return GlookoClient(region: .init(signInHosts: ["eu.glooko.test", "global.glooko.test"], dataHost: "eu.glooko.test"), configuration: config)
     }
 
+    func testRefusedSignInLogsGlookosReasonWithoutTheEmailPasswordOrCookie() async throws {
+        let email = "Person.Example@mail.example.test"
+        let c = client { _, _ in
+            let body = #"{"message":"Invalid email or password for \#(email)","locked":false,"user":{"email":"\#(email)","password":"\#(self.secret)","name":"Hidden Name"}}"#
+            return (401, ["Content-Type": "application/json", "Set-Cookie": "_logbook-web_session=cookie-value-never-log; Path=/", "X-Request-Id": "req-123"], Data(body.utf8))
+        }
+        let before = GlookoLog.lines.count
+        do { _ = try await c.signIn(email: " " + email, password: secret); XCTFail("Expected a refusal") }
+        catch GlookoError.credentialRejected(401, _) { }
+        let log = GlookoLog.lines.dropFirst(before).joined(separator: "\n")
+        for hidden in [email, email.lowercased(), secret, "cookie-value-never-log", "Hidden Name"] {
+            XCTAssertFalse(log.contains(hidden), "Logged \(hidden)")
+        }
+        XCTAssertTrue(log.contains("Invalid email or password for <email>"))
+        XCTAssertTrue(log.contains("locked: false"))
+        XCTAssertTrue(log.contains("x-request-id=req-123"))
+        XCTAssertTrue(log.contains("_logbook-web_session (set)"))
+        XCTAssertTrue(log.contains("leading or trailing spaces, has capitals"))
+        XCTAssertTrue(log.contains("Stopping after HTTP 401"))
+    }
+
     func testAccountChecksDistinguishTransientFailuresFromAnActualIdentityMismatch() async throws {
         for status in [429, 500, 503] {
             let c = client { _, _ in (status, [:], Data("{}".utf8)) }; c.sessionCookie = "offline=owned"

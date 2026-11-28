@@ -132,6 +132,7 @@ extension GlookoClient {
         let result = await scan(resource)
         try Task.checkCancellation()
         guard case .complete = result.outcome else {
+            GlookoLog.error("clock migration", "Reading \(resource) didn't finish: \(GlookoClient.redact("\(result.outcome)"))")
             if case .requestFailed(let status, _) = result.outcome, [301, 302, 303, 307, 308, 401, 403, 421].contains(status) {
                 throw GlookoError.authenticationRequired(status)
             }
@@ -140,7 +141,10 @@ extension GlookoClient {
         var offsets: [String: Int] = [:]
         for (guid, date) in dates {
             if let row = result.match(guid: guid).1 {
-                guard let timestamp = row["timestamp"] as? String else { throw GlookoError.invalidResponse }
+                guard let timestamp = row["timestamp"] as? String else {
+                    GlookoLog.error("clock migration", "A \(resource) row has no timestamp; fields \(row.keys.sorted().joined(separator: ","))")
+                    throw GlookoError.invalidResponse
+                }
                 offsets[guid] = try WallClock.storedOffset(timestamp: timestamp, at: date)
             } else { offsets[guid] = fallback[guid] }
         }

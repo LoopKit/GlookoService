@@ -10,22 +10,45 @@ public struct GlookoAccount: Codable, Equatable, Sendable {
 
 public extension GlookoClient {
     func verifiedAccount(expectedID: String? = nil, expectedEmail: String? = nil) async throws -> GlookoAccount {
+        GlookoLog.info("account", "Checking which account this session belongs to (expecting \(expectedID != nil ? "the saved account ID" : expectedEmail != nil ? "the email used to sign in" : "any account"))")
         let result = try await get("/api/v2/users")
-        if [301, 302, 303, 307, 308, 401, 403, 421].contains(result.status) { throw GlookoError.authenticationRequired(result.status) }
+        if [301, 302, 303, 307, 308, 401, 403, 421].contains(result.status) {
+            GlookoLog.error("account", "Session not accepted (HTTP \(result.status)); a new sign-in is needed")
+            throw GlookoError.authenticationRequired(result.status)
+        }
         guard result.status == 200 else {
+            GlookoLog.error("account", "Account check failed with HTTP \(result.status)")
             throw GlookoError.requestRejected(String(format: LocalizedString("Glooko's account check failed (HTTP %ld). Loop will try again.", comment: "Glooko error: the account check failed. The parameter is the HTTP status code."), result.status))
         }
-        guard let obj = try? JSONSerialization.jsonObject(with: result.body) as? [String: Any],
-              let users = obj["users"] as? [[String: Any]], users.count == 1,
-              let id = users[0]["guid"] as? String, !id.isEmpty,
-              let email = users[0]["email"] as? String, !email.isEmpty else {
+        guard let obj = try? JSONSerialization.jsonObject(with: result.body) as? [String: Any] else {
+            GlookoLog.error("account", "Account answer isn't a JSON object: \(GlookoLog.sanitisedBody(result.body, contentType: result.contentType))")
             throw GlookoError.invalidResponse
         }
-        guard (users[0]["softDeleted"] as? Bool) != true,
-              expectedID.map({ $0.caseInsensitiveCompare(id) == .orderedSame }) ?? true,
-              expectedEmail.map({ $0.caseInsensitiveCompare(email) == .orderedSame }) ?? true else {
+        guard let users = obj["users"] as? [[String: Any]], users.count == 1 else {
+            GlookoLog.error("account", "Expected exactly one user; answer has keys \(GlookoClient.keys(result.body)), users: \((obj["users"] as? [Any]).map { "\($0.count)" } ?? "missing")")
+            throw GlookoError.invalidResponse
+        }
+        guard let id = users[0]["guid"] as? String, !id.isEmpty else {
+            GlookoLog.error("account", "The user has no account ID (guid). User fields: \(users[0].keys.sorted().joined(separator: ","))")
+            throw GlookoError.invalidResponse
+        }
+        guard let email = users[0]["email"] as? String, !email.isEmpty else {
+            GlookoLog.error("account", "The user has no email. User fields: \(users[0].keys.sorted().joined(separator: ","))")
+            throw GlookoError.invalidResponse
+        }
+        if (users[0]["softDeleted"] as? Bool) == true {
+            GlookoLog.error("account", "Glooko marks this account as deleted (softDeleted)")
             throw HistoryRepository.Failure.accountMismatch
         }
+        if let expectedID, expectedID.caseInsensitiveCompare(id) != .orderedSame {
+            GlookoLog.error("account", "The session belongs to a different account ID from the saved one")
+            throw HistoryRepository.Failure.accountMismatch
+        }
+        if let expectedEmail, expectedEmail.caseInsensitiveCompare(email) != .orderedSame {
+            GlookoLog.error("account", "Glooko's email for this account, \(GlookoLog.maskedEmail(email)), differs from the one used, \(GlookoLog.maskedEmail(expectedEmail))")
+            throw HistoryRepository.Failure.accountMismatch
+        }
+        GlookoLog.info("account", "Account confirmed: \(GlookoLog.maskedEmail(email)), account key \(GlookoAccount(id: id.lowercased(), email: "").storageKey.prefix(8))")
         return GlookoAccount(id: id.lowercased(), email: email)
     }
 }

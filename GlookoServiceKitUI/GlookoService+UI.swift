@@ -27,9 +27,17 @@ final class GlookoServiceCoordinator: UINavigationController, ServiceOnboarding,
     init(service: GlookoService?, allowDebugFeatures: Bool) {
         self.service = service
         self.allowDebugFeatures = allowDebugFeatures
+        GlookoLog.info("screen", "Glooko \(service == nil ? "setup" : "settings") opened. \(Self.environment)")
         super.init(navigationBarClass: UINavigationBar.self, toolbarClass: UIToolbar.self)
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    /// The plugin build, Loop version, iOS version and phone region, for the top of every shared log.
+    static var environment: String {
+        let loop = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
+        let loopBuild = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"
+        return "GlookoService \(StatusView.build.replacingOccurrences(of: "\n", with: ", ")); Loop \(loop) (\(loopBuild)); iOS \(UIDevice.current.systemVersion); phone region \(Locale.current.region?.identifier ?? "none"), language \(Locale.preferredLanguages.first ?? "none")"
+    }
     override func viewDidLoad() {
         super.viewDidLoad()
         navigationBar.prefersLargeTitles = true
@@ -101,6 +109,7 @@ final class GlookoServiceCoordinator: UINavigationController, ServiceOnboarding,
     @Published var insulinEnabled = false
     @Published var glucoseEnabled = true
     @Published var allowCellular = false
+    @Published var sharingLog = false
     let askForStart: Bool
     var signIn: @MainActor (String, String, GlookoRegion, Date?, Bool, Bool, Bool, Bool) async throws -> Void = { _, _, _, _, _, _, _, _ in }
     var cancelled: () -> Void = {}
@@ -124,16 +133,23 @@ final class GlookoServiceCoordinator: UINavigationController, ServiceOnboarding,
         let region = self.region
         let start = askForStart ? historyStart : nil
         let remember = rememberPassword, insulin = insulinEnabled, cellular = allowCellular, glucose = glucoseEnabled
+        GlookoLog.info("screen", "Sign in tapped: region \(region.rawValue) (suggested for this phone: \(GlookoRegion.suggested(forRegionCode: Locale.current.region?.identifier).rawValue)), email \(GlookoLog.maskedEmail(self.email)), password \(GlookoLog.passwordFacts(secret)), first setup \(askForStart)")
         password = ""
         task = Task { [weak self] in
             do { try await action(email, secret, region, start, remember, insulin, cellular, glucose) }
-            catch { if !Task.isCancelled { self?.error = String(describing: error) } }
+            catch {
+                if !Task.isCancelled {
+                    GlookoLog.error("screen", "Sign-in screen shows: \(GlookoClient.redact(String(describing: error)))")
+                    self?.error = String(describing: error)
+                }
+            }
             self?.busy = false
             self?.task = nil
         }
     }
 
     func cancel() {
+        GlookoLog.info("screen", "Sign-in screen cancelled")
         task?.cancel(); task = nil; password = ""; busy = false
         cancelled()
     }
@@ -174,7 +190,13 @@ struct SignInView: View {
                         .disabled(model.busy).accessibilityIdentifier("glooko-history-start")
                 }
             }
-            if let error = model.error { Section { GlookoWarning(text: error) } }
+            if let error = model.error {
+                Section(footer: Text(LocalizedString("The log shows each step of the sign-in and Glooko's answers. Email addresses are masked, and passwords are never included. Check it before you share it.", comment: "Glooko settings: footer below the button that shares the sign-in log"))) {
+                    GlookoWarning(text: error)
+                    Button(LocalizedString("Share sign-in log", comment: "Glooko settings: button title")) { model.sharingLog = true }
+                        .accessibilityIdentifier("glooko-share-sign-in-log")
+                }
+            }
             Section {
                 Button(model.busy ? LocalizedString("Signing in…", comment: "Glooko settings: button title") : LocalizedString("Sign in", comment: "Glooko settings: button title")) { model.submit() }
                     .disabled(model.busy || model.email.isEmpty || model.password.isEmpty).accessibilityIdentifier("glooko-sign-in")
@@ -182,7 +204,16 @@ struct SignInView: View {
             }
         }
         .onDisappear { model.disappeared() }
+        .sheet(isPresented: $model.sharingLog) {
+            GlookoShareSheet(text: GlookoLog.export(header: GlookoServiceCoordinator.environment))
+        }
     }
+}
+
+struct GlookoShareSheet: UIViewControllerRepresentable {
+    let text: String
+    func makeUIViewController(context: Context) -> UIActivityViewController { UIActivityViewController(activityItems: [text], applicationActivities: nil) }
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }
 
 /// The one style for anything that needs the user's attention, so problems read the same on every screen.
@@ -241,7 +272,7 @@ struct StatusView: View {
     @State private var confirmDelete = false
     @State private var confirmErase = false
     @State private var showDiagnostics = false
-    private static let build: String = {
+    static let build: String = {
         let bundle = Bundle(for: GlookoServiceCoordinator.self)
         guard let url = bundle.url(forResource: "GlookoBuild", withExtension: "plist"),
               let data = try? Data(contentsOf: url),

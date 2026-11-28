@@ -104,6 +104,8 @@ public final class GlookoClient: @unchecked Sendable {
     @discardableResult
     public func signIn(email: String, password: String) async throws -> String {
         var failures: [String] = []
+        let secrets = [email.trimmingCharacters(in: .whitespacesAndNewlines): "<email>", password: "<password>"]
+        GlookoLog.info("sign-in", "Starting: region \(region.id?.rawValue ?? "custom"), sign-in hosts \(region.signInHosts.joined(separator: ", ")), data host \(region.dataHost), email \(GlookoLog.maskedEmail(email)), password \(GlookoLog.passwordFacts(password))")
         // v2 takes `userLogin` (app shape); v3 takes `user` (nightscout-connect after Glooko's 2025 change).
         let attempts: [(String, [String: Any])] = [
             ("/api/v3/users/sign_in", ["user": ["email": email, "password": password]]),
@@ -113,12 +115,16 @@ public final class GlookoClient: @unchecked Sendable {
             for (path, body) in attempts {
                 try Task.checkCancellation()
                 let result: HTTPResult
+                GlookoLog.info("sign-in", "Trying \(host)\(path) with a \(body.keys.sorted().joined(separator: ","))-shaped body")
                 do {
                     result = try await send("POST", host: host, path: path,
-                                            body: try JSONSerialization.data(withJSONObject: body), authenticated: false)
+                                            body: try JSONSerialization.data(withJSONObject: body), authenticated: false,
+                                            redacting: secrets)
                 } catch {
-                    if Task.isCancelled { throw CancellationError() }
-                    failures.append("\(host)\(path): network error \((error as NSError).code)"); continue
+                    if Task.isCancelled { GlookoLog.info("sign-in", "Cancelled"); throw CancellationError() }
+                    let failure = error as NSError
+                    GlookoLog.error("sign-in", "\(host)\(path): network error \(failure.domain) \(failure.code); trying the next option")
+                    failures.append("\(host)\(path): network error \(failure.code)"); continue
                 }
                 let usableCookie = result.setCookies.last(where: {
                     $0.name == Self.sessionCookieName && !$0.value.isEmpty &&
@@ -126,10 +132,18 @@ public final class GlookoClient: @unchecked Sendable {
                 })
                 let jsonResponse = result.contentType?.lowercased().contains("text/html") != true
                 lastSignInDiagnostics = "HTTP \(result.status); usable session cookie \(usableCookie != nil); non-HTML response \(jsonResponse)"
+                let sessionCookies = result.setCookies.filter { $0.name == Self.sessionCookieName }
+                let cookieState = usableCookie != nil ? "usable" : sessionCookies.isEmpty ? "missing" :
+                    sessionCookies.contains { $0.value.isEmpty } ? "empty" : "expired"
+                GlookoLog.info("sign-in", "\(host)\(path) answered HTTP \(result.status), content type \(result.contentType ?? "none"), session cookie \(cookieState)")
                 // MFA can issue a provisional cookie. It is not an authorised session.
-                if Self.twoFactorRequired(result.body) { throw GlookoError.twoFactorRequired }
+                if Self.twoFactorRequired(result.body) {
+                    GlookoLog.error("sign-in", "Glooko asked for two-step verification, which Loop can't do")
+                    throw GlookoError.twoFactorRequired
+                }
                 if (200..<300).contains(result.status), jsonResponse, let cookie = usableCookie {
                     sessionCookie = "\(cookie.name)=\(cookie.value)"
+                    GlookoLog.info("sign-in", "Signed in through \(host)\(path)")
                     return "\(host)\(path)"
                 }
                 // Never include server text or transport descriptions in a password-handling failure:
@@ -137,10 +151,13 @@ public final class GlookoClient: @unchecked Sendable {
                 failures.append("\(host)\(path): HTTP \(result.status); authorised session not established")
                 // A credential/account rejection will not improve on another host or payload shape.
                 if [401, 403, 423, 429].contains(result.status) {
+                    GlookoLog.error("sign-in", "Stopping after HTTP \(result.status) from \(host)\(path). Other hosts and body shapes aren't tried, so a wrong password can't lock the account.")
                     throw GlookoError.credentialRejected(result.status, region: region.id)
                 }
+                GlookoLog.error("sign-in", "\(host)\(path) didn't give a session (HTTP \(result.status), session cookie \(cookieState), JSON \(jsonResponse)); trying the next option")
             }
         }
+        GlookoLog.error("sign-in", "Every option failed: \(failures.joined(separator: " | "))")
         throw GlookoError.signInFailed(failures)
     }
 
@@ -150,12 +167,25 @@ public final class GlookoClient: @unchecked Sendable {
     public func listedRegion(email: String) async -> GlookoRegion? {
         let normalised = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let hash = SHA256.hash(data: Data(normalised.utf8)).map { String(format: "%02x", $0) }.joined()
-        guard let result = try? await send("GET", host: region.lookupHost, path: "/api/v2/users/region?emailHash=\(hash)",
-                                           body: nil, authenticated: false),
-              result.status == 200,
+        GlookoLog.info("region lookup", "Asking \(region.lookupHost) which region holds this email (sending only its SHA-256)")
+        let result: HTTPResult
+        do {
+            result = try await send("GET", host: region.lookupHost, path: "/api/v2/users/region?emailHash=\(hash)",
+                                    body: nil, authenticated: false)
+        } catch {
+            GlookoLog.error("region lookup", "Network error \((error as NSError).domain) \((error as NSError).code); no hint given")
+            return nil
+        }
+        guard result.status == 200,
               let object = try? JSONSerialization.jsonObject(with: result.body) as? [String: Any],
-              let base = (object["urls"] as? [String: Any])?["apiBase"] as? String else { return nil }
+              let base = (object["urls"] as? [String: Any])?["apiBase"] as? String else {
+            GlookoLog.error("region lookup", "No usable answer: HTTP \(result.status), body \(GlookoLog.sanitisedBody(result.body, contentType: result.contentType))")
+            return nil
+        }
         let listed = GlookoRegion(apiBase: base)
+        let host = URLComponents(string: base)?.host ?? "unreadable"
+        GlookoLog.info("region lookup", "Glooko lists this email at \(host), which is \(listed?.rawValue ?? "not a known region")" +
+            (listed == .europe ? ". Europe is ignored, because Glooko gives the same answer for an address it doesn't know." : ""))
         return listed == .europe ? nil : listed
     }
 
@@ -175,8 +205,11 @@ public final class GlookoClient: @unchecked Sendable {
     }
 
     public func send(_ method: String, host: String, path: String, body: Data?, authenticated: Bool,
-                     headers: [String: String] = [:]) async throws -> HTTPResult {
-        guard let url = URL(string: "https://\(host)\(path)") else { throw GlookoError.badURL(path) }
+                     headers: [String: String] = [:], redacting secrets: [String: String] = [:]) async throws -> HTTPResult {
+        guard let url = URL(string: "https://\(host)\(path)") else {
+            GlookoLog.error("HTTP", "Couldn't build a URL for \(method) \(host) \(GlookoClient.redact(path.prefix(80)))")
+            throw GlookoError.badURL(path)
+        }
         var req = URLRequest(url: url)
         req.httpMethod = method
         req.httpBody = body
@@ -186,10 +219,17 @@ public final class GlookoClient: @unchecked Sendable {
         req.setValue("Loop-GlookoService (+https://github.com/Nutcasey/GlookoService)", forHTTPHeaderField: "User-Agent")
         for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
         if authenticated {
-            guard let cookie = sessionCookie else { throw GlookoError.notSignedIn }
+            guard let cookie = sessionCookie else {
+                GlookoLog.error("HTTP", "\(method) \(host)\(url.path) not sent: no session cookie")
+                throw GlookoError.notSignedIn
+            }
             req.setValue(cookie, forHTTPHeaderField: "Cookie")
         }
         try Task.checkCancellation()
+        let queryNames = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.map(\.name).joined(separator: ",")
+        let request = "\(method) \(host)\(url.path)" + (queryNames.map { "?[\($0)]" } ?? "")
+        GlookoLog.info("HTTP", "→ \(request), \(body?.count ?? 0) bytes" +
+            (body.map { ", body keys \(Self.keys($0))" } ?? "") + (authenticated ? ", with session cookie" : ", no session cookie"))
         let upload: GlookoRequestTrace.Upload? = method == "PUT" && url.path == "/api/v2/insulins" ? .insulin :
             method == "PUT" && url.path == "/api/v2/foods" ? .carbs :
             method == "POST" && url.path == "/api/v3/device/file/upload" && url.query?.contains("extractorName=LibreviewCSV") == true ? .glucose : nil
@@ -197,15 +237,27 @@ public final class GlookoClient: @unchecked Sendable {
         let data: Data, response: URLResponse
         do { (data, response) = try await session.data(for: req, delegate: RefuseRedirects.shared) }
         catch {
+            let failure = error as NSError
+            GlookoLog.error("HTTP", "← \(request) failed after \(Int(Date().timeIntervalSince(started) * 1000)) ms: \(failure.domain) \(failure.code) \(GlookoClient.redact(failure.localizedDescription.prefix(200)))")
             requestObserver?(.init(upload: upload, method: method, route: url.path, status: nil, duration: Date().timeIntervalSince(started),
                 sentBytes: body?.count ?? 0, receivedBytes: 0, errorCode: (error as NSError).code))
             throw error
         }
         requestObserver?(.init(upload: upload, method: method, route: url.path, status: (response as? HTTPURLResponse)?.statusCode,
             duration: Date().timeIntervalSince(started), sentBytes: body?.count ?? 0, receivedBytes: data.count, errorCode: nil))
-        guard let http = response as? HTTPURLResponse else { throw GlookoError.invalidResponse }
+        guard let http = response as? HTTPURLResponse else {
+            GlookoLog.error("HTTP", "← \(request): not an HTTP response")
+            throw GlookoError.invalidResponse
+        }
         let fields = http.allHeaderFields.reduce(into: [String: String]()) { $0["\($1.key)"] = "\($1.value)" }
         let cookies = HTTPCookie.cookies(withResponseHeaderFields: fields, for: url)
+        let contentType = http.value(forHTTPHeaderField: "Content-Type")
+        let succeeded = (200..<300).contains(http.statusCode)
+        // A successful body can hold account and health data, so only failures and sign-in answers show theirs.
+        let showBody = !succeeded || !secrets.isEmpty
+        let line = "← \(request): HTTP \(http.statusCode) in \(Int(Date().timeIntervalSince(started) * 1000)) ms, \(data.count) bytes, \(contentType ?? "no content type"); headers: \(GlookoLog.headerSummary(http, cookies: cookies))" +
+            (showBody ? "; body \(GlookoLog.sanitisedBody(data, contentType: contentType, secrets: secrets))" : "")
+        if succeeded { GlookoLog.info("HTTP", line) } else { GlookoLog.error("HTTP", line) }
         let clock = DateFormatter()
         clock.locale = Locale(identifier: "en_US_POSIX"); clock.timeZone = TimeZone(secondsFromGMT: 0)
         clock.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"

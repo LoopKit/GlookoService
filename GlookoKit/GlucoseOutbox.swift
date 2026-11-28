@@ -255,6 +255,7 @@ public extension GlookoClient {
                 else if !Self.storedAwaitingGraph(reading, before) { result.differentInGlooko.append(reading) }
             } else { pending.append(reading) }
         }
+        GlookoLog.info("glucose", "\(readings.count) readings: \(result.confirmed.count) already in Glooko, \(result.differentInGlooko.count) different in Glooko, \(pending.count) to send")
         guard !pending.isEmpty else { return result }
         try Task.checkCancellation()
         let upload = try await send("POST", host: region.dataHost,
@@ -263,6 +264,7 @@ public extension GlookoClient {
             headers: ["Content-Type": "application/octet-stream"])
         if Self.fileWasRejected(upload.status) {
             result.rejected = pending; result.rejectedStatus = upload.status
+            GlookoLog.error("glucose", "Glooko refused the file of \(pending.count) readings (HTTP \(upload.status)); they wait an hour")
             return result
         }
         try requireGlucoseSuccess(upload)
@@ -275,6 +277,7 @@ public extension GlookoClient {
             if matched.count == pending.count { break }
         }
         result.confirmed += matched
+        GlookoLog.info("glucose", "After sending: \(matched.count) of \(pending.count) readings found in Glooko's records and graph")
         return result
     }
 
@@ -314,7 +317,10 @@ public extension GlookoClient {
         try requireGlucoseSuccess(session)
         guard let object = try JSONSerialization.jsonObject(with: session.body) as? [String: Any],
               let user = object["currentUser"] as? [String: Any],
-              let code = user["glookoCode"] as? String, !code.isEmpty else { throw GlookoError.invalidResponse }
+              let code = user["glookoCode"] as? String, !code.isEmpty else {
+            GlookoLog.error("glucose", "Glooko's session answer has no patient code (currentUser.glookoCode); keys \(GlookoClient.keys(session.body))")
+            throw GlookoError.invalidResponse
+        }
         // The cursor is update time, not measurement time. A day of margin also covers wall-clock offsets.
         let scan = await scan("cgm/egvs", since: Self.isoTimestamp(first.addingTimeInterval(-86400)))
         guard case .complete = scan.outcome else {
@@ -323,7 +329,10 @@ public extension GlookoClient {
         var stored: [String: [[String: Any]]] = [:]
         for row in scan.records where (row["softDeleted"] as? Bool) == false {
             guard let timestamp = row["displayTime"] as? String, timestamp.count >= 16,
-                  row["glucoseValue"] is NSNumber else { throw GlookoError.invalidResponse }
+                  row["glucoseValue"] is NSNumber else {
+                GlookoLog.error("glucose", "A stored glucose row lacks displayTime or glucoseValue; row fields \(row.keys.sorted().joined(separator: ","))")
+                throw GlookoError.invalidResponse
+            }
             stored[String(timestamp.prefix(16)), default: []].append(row)
         }
         return (stored, try await glucoseGraph(days: Set(readings.map { String($0.minute.prefix(10)) }).sorted(), code: code))
@@ -341,12 +350,21 @@ public extension GlookoClient {
             let result = try await get("/api/v3/graph/data?" + query.percentEncodedQuery!)
             try requireGlucoseSuccess(result)
             guard let object = try JSONSerialization.jsonObject(with: result.body) as? [String: Any],
-                  let series = object["series"] as? [String: Any] else { throw GlookoError.invalidResponse }
+                  let series = object["series"] as? [String: Any] else {
+                GlookoLog.error("glucose", "Glooko's graph answer for \(day) has no series; keys \(GlookoClient.keys(result.body))")
+                throw GlookoError.invalidResponse
+            }
             for key in ["cgmHigh", "cgmNormal", "cgmLow"] {
-                guard let rows = series[key] as? [[String: Any]] else { throw GlookoError.invalidResponse }
+                guard let rows = series[key] as? [[String: Any]] else {
+                    GlookoLog.error("glucose", "Glooko's graph answer for \(day) lacks the \(key) series; it has \(series.keys.sorted().joined(separator: ","))")
+                    throw GlookoError.invalidResponse
+                }
                 for row in rows {
                     guard let timestamp = row["timestamp"] as? String, timestamp.count >= 16,
-                          let value = row["value"] as? NSNumber else { throw GlookoError.invalidResponse }
+                          let value = row["value"] as? NSNumber else {
+                        GlookoLog.error("glucose", "A graph point in \(key) lacks timestamp or value; fields \(row.keys.sorted().joined(separator: ","))")
+                        throw GlookoError.invalidResponse
+                    }
                     points[String(timestamp.prefix(16)), default: []].append(value.intValue)
                 }
             }
