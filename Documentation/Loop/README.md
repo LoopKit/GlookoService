@@ -86,8 +86,8 @@ For a phone, use your own signing configuration and follow Loop’s normal insta
 After installing:
 
 - Confirm the Glooko service is discoverable and its build is shown on the status page.
-- Sign into the intended EU account and choose the reporting period and upload options.
-- Check **Diagnostics and live check** for both source queries finishing.
+- Choose the region your Glooko account is in, sign in, and choose the reporting period and upload options.
+- Check **Diagnostics and Glooko check** for both source queries finishing.
 - Restart Loop and check that source identity and query completion recover without changing therapy settings.
 - Compare actual eligible entries with Glooko; zero confirmed entries cannot establish clinical upload success.
 
