@@ -136,15 +136,16 @@ public enum GlookoLog {
         func mask(_ s: Substring) -> String { s.count <= 2 ? String(repeating: "•", count: s.count) : "\(s.first!)…\(s.last!)" }
         var masked: String
         if parts.count == 2 {
-            let domain = parts[1].split(separator: ".")
-            let tld = domain.count > 1 ? "." + domain.last! : ""
-            let host = domain.count > 1 ? parts[1].dropLast(tld.count) : parts[1]
+            let domain = parts[1].split(separator: ".", omittingEmptySubsequences: false)
+            let hasTLD = domain.count > 1 && !domain.last!.isEmpty
+            let tld = hasTLD ? "." + domain.last! : ""
+            let host = hasTLD ? parts[1].dropLast(tld.count) : parts[1]
             masked = "\(mask(parts[0]))@\(mask(host))\(tld)"
         } else { masked = "<no @ sign>" }
         masked += " (\(trimmed.count) characters"
         if trimmed != email { masked += ", leading or trailing spaces" }
         if trimmed != trimmed.lowercased() { masked += ", has capitals" }
-        if trimmed.contains(" ") { masked += ", has a space inside" }
+        if trimmed.contains(where: \.isWhitespace) { masked += ", has a space inside" }
         return masked + ")"
     }
 
@@ -157,6 +158,15 @@ public enum GlookoLog {
         return facts.joined(separator: ", ")
     }
 
+    /// Replaces listed secrets longest-first so a shorter secret can't leave part of a longer one behind.
+    public static func scrub(_ text: String, secrets: [(String, String)]) -> String {
+        var result = text
+        for (secret, label) in secrets.filter({ !$0.0.isEmpty }).sorted(by: { $0.0.count > $1.0.count }) {
+            result = result.replacingOccurrences(of: secret, with: label, options: .caseInsensitive)
+        }
+        return result
+    }
+
     /// Keys whose values Glooko uses for errors and outcomes. Every other value is shown only by type.
     static let readableKeys: Set<String> = [
         "error", "errors", "message", "messages", "status", "code", "reason", "detail", "details", "title",
@@ -164,47 +174,53 @@ public enum GlookoLog {
         "info", "warning", "warnings", "statuscode", "errorcode", "errormessage", "region", "base",
     ]
 
-    /// A safe summary of a response body. The listed secrets are replaced before anything else. JSON shows
-    /// its structure, with values only for error-like keys and true/false flags. URLs show only their host.
-    /// HTML shows its title.
-    public static func sanitisedBody(_ data: Data, contentType: String?, secrets: [String: String] = [:]) -> String {
+    /// A safe summary of a response body. JSON is parsed before secret replacement so a secret containing
+    /// JSON syntax can't break parsing, and escaped secrets are scrubbed after decoding. Values appear only
+    /// for error-like keys and true/false flags. URLs show only their host. HTML shows its title.
+    public static func sanitisedBody(_ data: Data, contentType: String?, secrets: [(String, String)] = []) -> String {
         guard !data.isEmpty else { return "(empty body)" }
-        var text = String(decoding: data, as: UTF8.self)
-        for (secret, label) in secrets where !secret.isEmpty {
-            text = text.replacingOccurrences(of: secret, with: label, options: .caseInsensitive)
+        if let object = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) {
+            return "JSON " + summarise(object, key: nil, depth: 0, secrets: secrets)
         }
-        if let object = try? JSONSerialization.jsonObject(with: Data(text.utf8), options: [.fragmentsAllowed]) {
-            return "JSON " + summarise(object, key: nil, depth: 0)
-        }
+        let text = scrub(String(decoding: data, as: UTF8.self), secrets: secrets)
         if contentType?.lowercased().contains("html") == true || text.lowercased().contains("<html") {
             let title = text.range(of: #"(?is)<title[^>]*>(.*?)</title>"#, options: .regularExpression).map {
                 text[$0].replacingOccurrences(of: #"(?is)</?title[^>]*>"#, with: "", options: .regularExpression)
                     .trimmingCharacters(in: .whitespacesAndNewlines)
             }
-            return "HTML, \(data.count) bytes, title: \(title.map { GlookoClient.redact($0.prefix(120)) } ?? "none")"
+            return "HTML, \(data.count) bytes, title: \(title.map { String(GlookoClient.redact($0).prefix(120)) } ?? "none")"
         }
         let flat = text.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
-        return "text, \(data.count) bytes: \(GlookoClient.redact(flat.prefix(300)))"
+        return "text, \(data.count) bytes: \(GlookoClient.redact(flat.prefix(1000)).prefix(300))"
     }
 
-    static func summarise(_ value: Any, key: String?, depth: Int) -> String {
+    static func summarise(_ value: Any, key: String?, depth: Int, secrets: [(String, String)] = []) -> String {
         let readable = key.map { readableKeys.contains($0.lowercased()) } ?? false
+        let isErrorMap = key?.lowercased() == "errors"
         switch value {
         case let dictionary as [String: Any]:
             guard depth < 5 else { return "{…}" }
             let fields = dictionary.keys.sorted().prefix(40).map { name in
-                "\(name): \(summarise(dictionary[name]!, key: readable ? key : name, depth: depth + 1))"
+                let child = dictionary[name]!
+                let childKey = isErrorMap && !(child is [String: Any]) ? key : name
+                let safeName = GlookoClient.redact(scrub(name, secrets: secrets))
+                return "\(safeName): \(summarise(child, key: childKey, depth: depth + 1, secrets: secrets))"
             }
             return "{" + fields.joined(separator: ", ") + (dictionary.count > 40 ? ", …" : "") + "}"
         case let array as [Any]:
             guard depth < 5 else { return "[…]" }
-            let items = array.prefix(5).map { summarise($0, key: key, depth: depth + 1) }
+            let items = array.prefix(5).map { item in
+                let itemKey = isErrorMap && (item is [String: Any]) ? nil : key
+                return summarise(item, key: itemKey, depth: depth + 1, secrets: secrets)
+            }
             return "[" + items.joined(separator: ", ") + (array.count > 5 ? ", … \(array.count) items" : "") + "]"
         case let string as String:
-            if let url = URLComponents(string: string), let scheme = url.scheme, scheme.hasPrefix("http"), let host = url.host {
+            let cleaned = scrub(string, secrets: secrets)
+            if let url = URLComponents(string: cleaned), let scheme = url.scheme?.lowercased(), scheme.hasPrefix("http"), let host = url.host {
                 return "<URL \(scheme)://\(host)>"
             }
-            return readable ? "\"\(GlookoClient.redact(string.prefix(200)))\"" : "<text, \(string.count) characters>"
+            if readable { return "\"\(GlookoClient.redact(cleaned).prefix(200))\"" }
+            return cleaned != string ? "<text>" : "<text, \(string.count) characters>"
         case let number as NSNumber:
             if CFGetTypeID(number) == CFBooleanGetTypeID() { return number.boolValue ? "true" : "false" }
             return readable ? number.stringValue : "<number>"
@@ -214,15 +230,18 @@ public enum GlookoLog {
     }
 
     /// Response headers that help trace a request. Cookies appear by name and state only.
-    public static func headerSummary(_ response: HTTPURLResponse, cookies: [HTTPCookie]) -> String {
+    public static func headerSummary(_ response: HTTPURLResponse, cookies: [HTTPCookie], secrets: [(String, String)] = []) -> String {
         let wanted = ["server", "via", "x-request-id", "x-runtime", "cf-ray", "x-amz-cf-id", "x-amz-cf-pop",
                       "x-cache", "www-authenticate", "retry-after", "x-frame-options", "content-length"]
         var parts: [String] = []
         for (name, value) in response.allHeaderFields {
             let lower = "\(name)".lowercased()
-            if wanted.contains(lower) { parts.append("\(lower)=\(GlookoClient.redact("\(value)".prefix(120)))") }
+            if wanted.contains(lower) {
+                parts.append("\(lower)=\(GlookoClient.redact(scrub("\(value)", secrets: secrets)).prefix(120))")
+            }
             if lower == "location", let url = URLComponents(string: "\(value)") {
-                parts.append("location=\(url.host ?? "(relative)")\(url.path)")
+                let path = GlookoClient.redact(scrub(url.path, secrets: secrets)).prefix(120)
+                parts.append("location=\(url.host ?? "(relative)")\(path)")
             }
         }
         let cookieNames = cookies.map { cookie in

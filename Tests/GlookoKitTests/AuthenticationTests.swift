@@ -28,6 +28,40 @@ final class AuthenticationTests: XCTestCase {
         XCTAssertTrue(log.contains("_logbook-web_session (set)"))
         XCTAssertTrue(log.contains("leading or trailing spaces, has capitals"))
         XCTAssertTrue(log.contains("Stopping after HTTP 401"))
+        XCTAssertFalse(log.contains("bytes, body keys"), "Sign-in logs must not expose the request size")
+    }
+
+    func testSignInLoggingHandlesDuplicateEscapedSyntaxSecretsNestedObjectsAndSuccessfulBodies() async throws {
+        // Password equal to email must not crash; a password matching JSON syntax must not break JSON parsing;
+        // JSON-escaped secrets must still be scrubbed; nested objects under readable keys must not expose PII.
+        let email = "person@example.test"
+        for password in [email, email + "-extra-suffix", #"pass"with\slash"#, "false", ":"] {
+            let escaped = password.replacingOccurrences(of: #"\"#, with: #"\\"#).replacingOccurrences(of: "\"", with: #"\""#)
+            let c = client { _, _ in
+                let body = #"{"message":"Rejected \#(escaped) for \#(email)","locked":false,"result":{"user":{"firstName":"Hidden First","glookoCode":"secret-code"},"error":"Denied"},"errors":{"email":["is invalid"]}}"#
+                return (401, ["Content-Type": "application/json"], Data(body.utf8))
+            }
+            let before = GlookoLog.lines.count
+            do { _ = try await c.signIn(email: email, password: password); XCTFail("Expected a refusal") }
+            catch GlookoError.credentialRejected(401, _) { }
+            let log = GlookoLog.lines.dropFirst(before).joined(separator: "\n")
+            for hidden in [email, "-extra-suffix", #"pass"with\slash"#, "Hidden First", "secret-code"] {
+                XCTAssertFalse(log.contains(hidden), "Logged \(hidden) for password \(password)")
+            }
+            XCTAssertTrue(log.contains(#"error: "Denied""#), "Expected nested error message for \(password)")
+            XCTAssertTrue(log.contains(#"email: ["is invalid"]"#), "Expected Rails error map for \(password)")
+        }
+
+        // A successful sign-in must never log its response body.
+        let ok = client { _, _ in
+            (200, ["Content-Type": "application/json", "Set-Cookie": "_logbook-web_session=cookie-value; Path=/; Secure"],
+             Data(#"{"success":true,"message":"Welcome marker"}"#.utf8))
+        }
+        let beforeOK = GlookoLog.lines.count
+        _ = try await ok.signIn(email: email, password: secret)
+        let okLog = GlookoLog.lines.dropFirst(beforeOK).joined(separator: "\n")
+        XCTAssertFalse(okLog.contains("Welcome marker"), "Successful sign-in body must not be logged")
+        XCTAssertFalse(okLog.contains("cookie-value"))
     }
 
     func testAccountChecksDistinguishTransientFailuresFromAnActualIdentityMismatch() async throws {
@@ -130,8 +164,10 @@ final class AuthenticationTests: XCTestCase {
     }
     func testTransportFailuresRotateWithoutExposingDescriptionsAndCancellationStopsRotation() async throws {
         let c = client { [secret] _, _ in throw NSError(domain: "offline", code: 999, userInfo: [NSLocalizedDescriptionKey: secret]) }
+        let before = GlookoLog.lines.count
         do { _ = try await c.signIn(email: "offline@example.test", password: secret); XCTFail("Expected failure") }
         catch { XCTAssertFalse(String(describing: error).contains(secret)) }
+        XCTAssertFalse(GlookoLog.lines.dropFirst(before).joined(separator: "\n").contains(secret), "Transport error must not log password")
         XCTAssertEqual(AuthenticationProtocol.count, 4)
         AuthenticationProtocol.configure { _, _ in throw CancellationError() }
         let (stream, continuation) = AsyncStream<Void>.makeStream()
