@@ -474,7 +474,7 @@ final class ServiceUploadTests: XCTestCase {
         OfflineGlooko.reset(accountID: accountID)
         OfflineGlooko.expireSessionAndRejectPassword()
         do { _ = try await service.signIn(email: "offline@example.test", password: "invented", region: .canada); XCTFail("Expected refusal") }
-        catch GlookoError.credentialRejected(401, .canada?) { }
+        catch GlookoError.credentialRejected(401, .canada?, _) { }
         XCTAssertEqual(service.options.region, .unitedStates)
     }
 

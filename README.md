@@ -373,7 +373,7 @@ Glooko [distinguishes device-delivered from manually entered insulin](https://su
 | What you see | What it means and what to do |
 |---|---|
 | Glooko missing from Add Service | Recheck the workspace project, the scheme's build target and plugin embedding |
-| Sign-in refused | Check the region, email and password. Tap **Share sign-in log** under the error: it shows Glooko's own reason |
+| Sign-in refused | The error quotes Glooko's own reason and says what to do. **Open my.glooko.com** (or your region's site) checks the email and password on Glooko's website, where you can reset the password. If the website accepts them but Loop doesn't, tap **Share sign-in log** |
 | **Sign in needed** | The session expired. Tap **Sign in** in the header. A saved password can't get past every account or sign-in challenge |
 | **Some data can't be sent** | Read the warning in the stream's section; Diagnostics shows the detail |
 | Insulin note: *Loop isn't using a real pump* | Expected between pumps, before setup and with the Pump Simulator. Pump insulin sends once a real pump is set up. Logged doses, carbs and glucose still work |

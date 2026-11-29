@@ -36,6 +36,11 @@ public enum GlookoRegion: String, CaseIterable, Codable, Sendable {
         }
     }
 
+    /// Glooko's own web sign-in for the region, where people can check their email and password or reset them.
+    public var website: URL {
+        URL(string: self == .unitedStates ? "https://my.glooko.com" : "https://\(rawValue).my.glooko.com")!
+    }
+
     /// Reads a region from an `https://<region>.patient-api.glooko.com` address. Anything else is ignored.
     init?(apiBase: String) {
         guard let url = URLComponents(string: apiBase), url.scheme?.lowercased() == "https", let host = url.host?.lowercased(),
@@ -155,7 +160,8 @@ public final class GlookoClient: @unchecked Sendable {
                 // A credential/account rejection will not improve on another host or payload shape.
                 if [401, 403, 423, 429].contains(result.status) {
                     GlookoLog.error("sign-in", "Stopping after HTTP \(result.status) from \(host)\(path). Other hosts and body shapes aren't tried, so a wrong password can't lock the account.")
-                    throw GlookoError.credentialRejected(result.status, region: region.id)
+                    let said = GlookoLog.readableMessage(result.body, secrets: secrets)
+                    throw GlookoError.credentialRejected(result.status, region: region.id, glookoSays: said)
                 }
                 GlookoLog.error("sign-in", "\(host)\(path) didn't give a session (HTTP \(result.status), session cookie \(cookieState), JSON \(jsonResponse))\(twoHundredBody); trying the next option")
             }
@@ -341,7 +347,10 @@ private final class RefuseRedirects: NSObject, URLSessionTaskDelegate, @unchecke
 
 public enum GlookoError: Error, CustomStringConvertible {
     case signInFailed([String]), twoFactorRequired, notSignedIn, badURL(String), invalidResource, invalidResponse
-    case authenticationRequired(Int), credentialRejected(Int, region: GlookoRegion?), requestRejected(String), entriesRefused(status: Int, detail: String)
+    case authenticationRequired(Int), requestRejected(String), entriesRefused(status: Int, detail: String)
+    /// Glooko refused the email and password, or the account. `glookoSays` is Glooko's own message, with the
+    /// email and password taken out.
+    case credentialRejected(Int, region: GlookoRegion?, glookoSays: String?)
     /// Refused in the chosen region, and Glooko lists the email in another one.
     case listedInAnotherRegion(tried: GlookoRegion, listed: GlookoRegion)
     public var description: String {
@@ -353,15 +362,44 @@ public enum GlookoError: Error, CustomStringConvertible {
         case .invalidResource: return "Invalid Glooko resource name"
         case .invalidResponse: return LocalizedString("Glooko sent an unexpected response.", comment: "Glooko error: Glooko's reply couldn't be read")
         case .authenticationRequired: return LocalizedString("The Glooko session has expired. Sign in again.", comment: "Glooko error: the session expired")
-        case .credentialRejected(let status, let region?):
-            return String(format: LocalizedString("Glooko's %1$@ servers refused the sign-in or restricted this account (HTTP %2$ld). Check the email, password and region, then sign in again.", comment: "Glooko error: sign-in refused. The parameters are the region name and the HTTP status code."), region.localizedName, status)
-        case .credentialRejected(let status, nil):
-            return String(format: LocalizedString("Glooko refused the sign-in or restricted this account (HTTP %ld). Check the email and password, then sign in again.", comment: "Glooko error: sign-in refused. The parameter is the HTTP status code."), status)
+        case .credentialRejected(let status, let region, let said):
+            return Self.refusal(status: status, region: region, glookoSays: said)
         case .listedInAnotherRegion(let tried, let listed):
-            return String(format: LocalizedString("Glooko's %1$@ servers refused the sign-in, and Glooko lists this email in the %2$@ region. Choose that region, then sign in again.", comment: "Glooko error: the account is in another region. The parameters are the region tried and the region Glooko lists."), tried.localizedName, listed.localizedName)
+            return String(format: LocalizedString("Glooko's %1$@ servers didn't accept this email and password. Glooko's records suggest the account is in the %2$@ region. Choose that region and sign in again.", comment: "Glooko error: the account may be in another region. The parameters are the region tried and the region Glooko suggests."), tried.localizedName, listed.localizedName)
         case .requestRejected(let reason): return reason
         case .entriesRefused(let status, let detail): return String(format: LocalizedString("Glooko refused the insulin entries (HTTP %1$ld): %2$@", comment: "Glooko error: insulin refused. The parameters are the HTTP status code and Glooko's reason."), status, detail)
         }
+    }
+
+    /// What Glooko said, in plain words, then what to do about it.
+    private static func refusal(status: Int, region: GlookoRegion?, glookoSays: String?) -> String {
+        let website = region?.website.host ?? "my.glooko.com"
+        let servers = region.map { String(format: LocalizedString("Glooko's %@ servers", comment: "Glooko error: who refused the sign-in. The parameter is the region name."), $0.localizedName) }
+            ?? LocalizedString("Glooko", comment: "Glooko error: who refused the sign-in when the region isn't known")
+        var text: String
+        switch status {
+        case 401:
+            text = String(format: LocalizedString("%@ didn't accept this email and password.", comment: "Glooko error: wrong email or password. The parameter says who refused it, such as Glooko's United States servers."), servers)
+        case 423:
+            text = LocalizedString("Glooko says this account is locked, usually after several wrong passwords.", comment: "Glooko error: the account is locked")
+        case 429:
+            text = LocalizedString("Glooko has had too many sign-in attempts.", comment: "Glooko error: too many sign-in attempts")
+        default:
+            text = String(format: LocalizedString("%1$@ refused this account (HTTP %2$ld). It may be locked or restricted.", comment: "Glooko error: the account was refused. The parameters say who refused it and give the HTTP status code."), servers, status)
+        }
+        if let glookoSays, !glookoSays.isEmpty {
+            text += " " + String(format: LocalizedString("Glooko says: “%@”", comment: "Glooko error: Glooko's own words about a refused sign-in. The parameter is Glooko's message."), glookoSays)
+        }
+        text += "\n\n"
+        switch status {
+        case 401:
+            text += String(format: LocalizedString("Check both are typed exactly, with no old password filled in for you. Then try them at %1$@. If the website refuses them too, reset the password there. If your account was made in another region, choose that region.", comment: "Glooko error: what to do about a wrong email or password. The parameter is Glooko's website, such as my.glooko.com."), website)
+        case 429:
+            text += LocalizedString("Wait a few minutes before trying again.", comment: "Glooko error: what to do after too many sign-in attempts")
+        default:
+            text += String(format: LocalizedString("Sign in at %1$@ to check the account, or reset the password there. If it still won't work, contact Glooko support.", comment: "Glooko error: what to do about a locked or restricted account. The parameter is Glooko's website, such as my.glooko.com."), website)
+        }
+        return text
     }
 }
 

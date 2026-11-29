@@ -17,7 +17,7 @@ final class AuthenticationTests: XCTestCase {
         }
         let before = GlookoLog.lines.count
         do { _ = try await c.signIn(email: " " + email, password: secret); XCTFail("Expected a refusal") }
-        catch GlookoError.credentialRejected(401, _) { }
+        catch GlookoError.credentialRejected(401, _, _) { }
         let log = GlookoLog.lines.dropFirst(before).joined(separator: "\n")
         for hidden in [email, email.lowercased(), secret, "cookie-value-never-log", "Hidden Name"] {
             XCTAssertFalse(log.contains(hidden), "Logged \(hidden)")
@@ -43,7 +43,7 @@ final class AuthenticationTests: XCTestCase {
             }
             let before = GlookoLog.lines.count
             do { _ = try await c.signIn(email: email, password: password); XCTFail("Expected a refusal") }
-            catch GlookoError.credentialRejected(401, _) { }
+            catch GlookoError.credentialRejected(401, _, _) { }
             let log = GlookoLog.lines.dropFirst(before).joined(separator: "\n")
             for hidden in [email, "-extra-suffix", #"pass"with\slash"#, "Hidden First", "secret-code"] {
                 XCTAssertFalse(log.contains(hidden), "Logged \(hidden) for password \(password)")
@@ -62,6 +62,28 @@ final class AuthenticationTests: XCTestCase {
         let okLog = GlookoLog.lines.dropFirst(beforeOK).joined(separator: "\n")
         XCTAssertFalse(okLog.contains("Welcome marker"), "Successful sign-in body must not be logged")
         XCTAssertFalse(okLog.contains("cookie-value"))
+    }
+
+    func testARefusedSignInSaysWhatGlookoSaidAndWhereToCheckWithoutEchoingCredentials() async throws {
+        AuthenticationProtocol.configure { _, _ in
+            (401, ["Content-Type": "application/json"], Data(#"{"error":"Wrong password for someone@example.test"}"#.utf8))
+        }
+        let config = URLSessionConfiguration.ephemeral; config.protocolClasses = [AuthenticationProtocol.self]
+        let c = GlookoClient(region: .init(signInHosts: ["us.glooko.test"], dataHost: "us.glooko.test", id: .unitedStates), configuration: config)
+        do { _ = try await c.signIn(email: "someone@example.test", password: secret); XCTFail("Expected a refusal") }
+        catch let error as GlookoError {
+            guard case .credentialRejected(401, .unitedStates?, let said) = error else { return XCTFail("\(error)") }
+            XCTAssertEqual(said, "Wrong password for <email>")
+            let text = error.description
+            for expected in ["United States", "didn't accept this email and password", "Glooko says: “Wrong password for <email>”", "my.glooko.com", "reset the password"] {
+                XCTAssertTrue(text.contains(expected), "Missing \(expected) in \(text)")
+            }
+            XCTAssertFalse(text.contains("someone@example.test") || text.contains(secret))
+        }
+        XCTAssertEqual(GlookoRegion.europe.website.host, "eu.my.glooko.com")
+        XCTAssertEqual(GlookoRegion.germanyFrance.website.host, "de-fr.my.glooko.com")
+        XCTAssertTrue(GlookoError.credentialRejected(423, region: .canada, glookoSays: nil).description.contains("locked"))
+        XCTAssertTrue(GlookoError.credentialRejected(429, region: .canada, glookoSays: nil).description.contains("Wait a few minutes"))
     }
 
     func testAccountChecksDistinguishTransientFailuresFromAnActualIdentityMismatch() async throws {
@@ -143,7 +165,7 @@ final class AuthenticationTests: XCTestCase {
         for status in [401, 403, 423, 429] {
             let c = client { [secret] _, _ in (status, [:], Data("server echoed \(secret)".utf8)) }
             do { _ = try await c.signIn(email: "offline@example.test", password: secret); XCTFail("Expected rejection") }
-            catch GlookoError.credentialRejected(let actual, _) { XCTAssertEqual(actual, status) }
+            catch GlookoError.credentialRejected(let actual, _, _) { XCTAssertEqual(actual, status) }
             XCTAssertEqual(AuthenticationProtocol.count, 1)
             XCTAssertNil(c.sessionCookie); XCTAssertFalse(c.lastSignInDiagnostics.contains(secret))
         }
@@ -252,13 +274,13 @@ final class RegionTests: XCTestCase {
             return (200, [:], Data(#"{"urls":{"apiBase":"https://ca.patient-api.glooko.com","webApp":"https://ca.my.glooko.com"}}"#.utf8))
         }
         do { _ = try await c.signIn(email: "person@example.test", password: secret); XCTFail("Expected rejection") }
-        catch GlookoError.credentialRejected(401, .unitedStates?) { }
+        catch GlookoError.credentialRejected(401, .unitedStates?, _) { }
         XCTAssertEqual(RegionProtocol.count, 1, "A refused password is never tried again, in this region or another")
         let listed = await c.listedRegion(email: "  Person@Example.TEST ")
         XCTAssertEqual(listed, .canada)
         let message = GlookoError.listedInAnotherRegion(tried: .unitedStates, listed: .europe).description
         XCTAssertTrue(message.contains("United States") && message.contains("Europe and UK"))
-        XCTAssertTrue(GlookoError.credentialRejected(401, region: .canada).description.contains("Canada"))
+        XCTAssertTrue(GlookoError.credentialRejected(401, region: .canada, glookoSays: nil).description.contains("Canada"))
     }
 
     func testAnUnreadableOrForeignLookupAnswerIsIgnored() async {

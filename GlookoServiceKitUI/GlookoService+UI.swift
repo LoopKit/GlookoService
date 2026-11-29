@@ -110,6 +110,8 @@ final class GlookoServiceCoordinator: UINavigationController, ServiceOnboarding,
     @Published var glucoseEnabled = true
     @Published var allowCellular = false
     @Published var sharingLog = false
+    /// Glooko's website for the region, offered after a refusal so the email and password can be checked there.
+    @Published var website: URL?
     let askForStart: Bool
     var signIn: @MainActor (String, String, GlookoRegion, Date?, Bool, Bool, Bool, Bool) async throws -> Void = { _, _, _, _, _, _, _, _ in }
     var cancelled: () -> Void = {}
@@ -125,7 +127,7 @@ final class GlookoServiceCoordinator: UINavigationController, ServiceOnboarding,
 
     func submit() {
         guard !busy else { return }
-        busy = true; error = nil
+        busy = true; error = nil; website = nil
         finished = false
         let action = signIn
         let email = self.email.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -141,6 +143,11 @@ final class GlookoServiceCoordinator: UINavigationController, ServiceOnboarding,
                 if !Task.isCancelled {
                     GlookoLog.error("screen", "Sign-in screen shows: \(GlookoClient.redact(String(describing: error)))")
                     self?.error = String(describing: error)
+                    switch error {
+                    case GlookoError.credentialRejected(let status, _, _) where status != 429: self?.website = region.website
+                    case GlookoError.listedInAnotherRegion: self?.website = region.website
+                    default: break
+                    }
                 }
             }
             self?.busy = false
@@ -193,6 +200,10 @@ struct SignInView: View {
             if let error = model.error {
                 Section(footer: Text(LocalizedString("The log shows each step of the sign-in and Glooko's answers. Email addresses are masked, and passwords are never included. Check it before you share it.", comment: "Glooko settings: footer below the button that shares the sign-in log"))) {
                     GlookoWarning(text: error)
+                    if let website = model.website {
+                        Link(String(format: LocalizedString("Open %@", comment: "Glooko settings: button that opens Glooko's website, such as my.glooko.com"), website.host ?? "Glooko"), destination: website)
+                            .accessibilityIdentifier("glooko-open-website")
+                    }
                     Button(LocalizedString("Share sign-in log", comment: "Glooko settings: button title")) { model.sharingLog = true }
                         .accessibilityIdentifier("glooko-share-sign-in-log")
                 }

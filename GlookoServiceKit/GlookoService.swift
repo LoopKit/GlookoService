@@ -314,12 +314,12 @@ public final class GlookoService: Service {
         let verified: GlookoAccount
         do {
             do { try await fresh.signIn(email: email, password: password) }
-            catch GlookoError.credentialRejected(401, let tried?) {
+            catch GlookoError.credentialRejected(401, let tried?, let said) {
                 // An account in another region gets the same 401 as a wrong password, so say where Glooko lists it.
                 if let listed = await fresh.listedRegion(email: email), listed != tried {
                     throw GlookoError.listedInAnotherRegion(tried: tried, listed: listed)
                 }
-                throw GlookoError.credentialRejected(401, region: tried)
+                throw GlookoError.credentialRejected(401, region: tried, glookoSays: said)
             }
             verified = try await fresh.verifiedAccount(expectedEmail: email)
         } catch {

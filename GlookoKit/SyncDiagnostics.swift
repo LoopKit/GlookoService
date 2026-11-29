@@ -167,6 +167,26 @@ public enum GlookoLog {
         return result
     }
 
+    /// Glooko's own error message from an answer, safe to show: the first `error` or `message` text, with the
+    /// listed secrets and anything like an email or token taken out. Nil when there's no such text.
+    public static func readableMessage(_ data: Data, secrets: [(String, String)] = []) -> String? {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        func first(_ value: Any?) -> String? {
+            switch value {
+            case let text as String: return text
+            case let list as [Any]: return list.lazy.compactMap(first).first
+            case let map as [String: Any]: return map.keys.sorted().lazy.compactMap { first(map[$0]) }.first
+            default: return nil
+            }
+        }
+        for key in ["error", "message", "errors", "error_description", "errorMessage"] {
+            if let text = first(object[key])?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
+                return String(GlookoClient.redact(scrub(text, secrets: secrets)).prefix(200))
+            }
+        }
+        return nil
+    }
+
     /// Keys whose values Glooko uses for errors and outcomes. Every other value is shown only by type.
     static let readableKeys: Set<String> = [
         "error", "errors", "message", "messages", "status", "code", "reason", "detail", "details", "title",
