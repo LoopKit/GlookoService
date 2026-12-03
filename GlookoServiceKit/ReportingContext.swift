@@ -16,6 +16,9 @@ struct ReportingContext: Codable, Equatable {
     var timeZone: TimeZone { TimeZone(identifier: timeZoneIdentifier) ?? .current }
     var controllerTimeZone: TimeZone { controllerTimeZoneIdentifier.flatMap(TimeZone.init(identifier:)) ?? timeZone }
     var isRealPump: Bool { sourceID != nil }
+    /// Loop can store a snapshot with no pump while it starts. That says nothing about which pump delivered a dose.
+    var describesPump: Bool { sourceName != Self.noPump }
+    private static let noPump = "No pump connected"
 
     init(_ stored: StoredSettings) {
         date = stored.date
@@ -23,11 +26,12 @@ struct ReportingContext: Codable, Equatable {
         insulinName = stored.insulinType?.brandName
         timeZoneIdentifier = stored.basalRateSchedule?.timeZone.identifier ?? stored.controllerTimeZone.identifier
         let device = stored.pumpDevice
-        sourceName = device?.model ?? device?.name ?? "No pump connected"
+        sourceName = device?.model ?? device?.name ?? Self.noPump
         let description = [device?.name, device?.manufacturer, device?.model].compactMap { $0 }.joined(separator: " ").lowercased()
-        let serial = device?.udiDeviceIdentifier ?? device?.localIdentifier
-        if let device, let serial, !serial.isEmpty, device.manufacturer != nil, device.model != nil,
+        // A maker and model identify a real pump. Not every driver gives a serial: MedtrumKit gives none.
+        if let device, device.manufacturer != nil, device.model != nil,
            !description.contains("mock"), !description.contains("simulator") {
+            let serial = device.udiDeviceIdentifier ?? device.localIdentifier ?? ""
             let identity = [device.name ?? "", device.manufacturer ?? "", device.model ?? "", serial].joined(separator: "|")
             sourceID = SHA256.hash(data: Data(identity.utf8)).map { String(format: "%02x", $0) }.joined()
         } else { sourceID = nil }

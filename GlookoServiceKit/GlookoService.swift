@@ -236,7 +236,7 @@ public final class GlookoService: Service {
         if !insulinEnabled { status.insulinWaiting = nil }
         else if !(doseQueryDrained && settingsQueryDrained) { status.insulinWaiting = Self.waitingForLoopHistory }
         else if contexts.isEmpty { status.insulinWaiting = Self.waitingForPumpSettings }
-        else { status.insulinWaiting = contexts.last?.isRealPump == true ? nil : Self.waitingForPump }
+        else { status.insulinWaiting = pumpContexts.last?.isRealPump == true ? nil : Self.waitingForPump }
         return status
     }
     public var summary: Summary { snapshot.summary }
@@ -252,7 +252,7 @@ public final class GlookoService: Service {
                                       pendingDoses: insulin?.due.count ?? 0,
                                       committedThrough: insulin?.basalHorizon(now: Date()), lateDoses: 0, conflictCount: 0,
                                       hasUnuploadedRecords: insulin?.due.isEmpty == false,
-                                      sourceName: contexts.last?.sourceName, pumpUploadName: nil, canStartNewPeriod: false,
+                                      sourceName: (pumpContexts.last ?? contexts.last)?.sourceName, pumpUploadName: nil, canStartNewPeriod: false,
                                       pendingCarbs: carbs?.due.count ?? 0, pendingGlucose: glucose?.due.count ?? 0, correctedBasalIntervals: 0),
                      delays: delays)
         }
@@ -745,7 +745,7 @@ public final class GlookoService: Service {
         guard var outbox = insulin else { throw ServiceError.blocked(insulinStorageError ?? LocalizedString("Loop's record of insulin sent to Glooko is unavailable", comment: "Glooko error: saved insulin uploads aren't loaded")) }
         guard doseQueryDrained, settingsQueryDrained else { throw ServiceError.waiting(Self.waitingForLoopHistory) }
         guard !contexts.isEmpty else { throw ServiceError.waiting(Self.waitingForPumpSettings) }
-        let captured = contexts
+        let captured = pumpContexts
         let before = outbox.doses.count
         outbox.retainDoses { dose in
             let source = captured.last(where: { $0.date <= dose.start }) ?? captured.first
@@ -765,9 +765,13 @@ public final class GlookoService: Service {
     public static var waitingForPumpSettings: String { LocalizedString("Waiting for a pump to be set up in Loop.", comment: "Glooko status: insulin waits for pump settings") }
     public static var waitingForPump: String { LocalizedString("Loop isn't using a real pump, so there's no pump insulin to send. Doses you log in Loop are still sent.", comment: "Glooko status: no real pump, so pump insulin is held") }
 
+    /// Called on the state queue.
+    private var pumpContexts: [ReportingContext] { contexts.filter(\.describesPump) }
+
     /// An original dose wins. A settings fallback must cover its own delivery time without a drug change.
     private func reportedInsulinName(for dose: SourceDose) -> String? {
         if let name = dose.insulinName { return name }
+        let contexts = pumpContexts
         guard dose.manual != true, let context = contexts.last(where: { $0.date <= dose.start }), let name = context.insulinName,
               !contexts.contains(where: { $0.date > dose.start && $0.date < dose.end && $0.insulinName != name }) else { return nil }
         return name
@@ -1357,7 +1361,10 @@ extension GlookoService: RemoteDataService {
                 var updated = contexts
                 for settings in stored.sorted(by: { $0.date < $1.date }) {
                     let context = ReportingContext(settings)
-                    if updated.last.map({ context.date >= $0.date && !context.hasSameConfiguration(as: $0) }) ?? true { updated.append(context) }
+                    // Loop sends its history again when the service is added again. A snapshot already kept is read
+                    // afresh, so a pump an earlier version didn't recognise is recognised.
+                    if let index = updated.lastIndex(where: { $0.date == context.date }) { updated[index] = context }
+                    else if updated.last.map({ context.date >= $0.date && !context.hasSameConfiguration(as: $0) }) ?? true { updated.append(context) }
                 }
                 guard var owned = history else {
                     contexts = updated // Retain live context so recovery can archive the failed file explicitly.

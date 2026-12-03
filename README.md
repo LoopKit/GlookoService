@@ -50,7 +50,7 @@ GlookoService is a reporting plugin for [Loop](https://loopkit.github.io/loopdoc
 | Therapy settings and pump status | Used locally to identify the source, timing and insulin | Nothing: settings are not uploaded and no pump is registered in Glooko |
 
 What is never sent:
-- **Excluded from insulin:** the Pump Simulator and sources without an identifiable real pump. Doses logged in Loop are the exception, because they don't depend on a pump.
+- **Excluded from insulin:** the Pump Simulator and sources without an identifiable real pump, meaning one Loop names by maker and model. Doses logged in Loop are the exception, because they don't depend on a pump.
 - **Excluded from glucose:** CGM Simulator readings.
 - **Excluded from carbs:** carbs other apps wrote to Apple Health.
 
@@ -377,6 +377,7 @@ Glooko [distinguishes device-delivered from manually entered insulin](https://su
 | **Sign in needed** | The session expired. Tap **Sign in** in the header. A saved password can't get past every account or sign-in challenge |
 | **Some data can't be sent** | Read the warning in the stream's section; Diagnostics shows the detail |
 | Insulin note: *Loop isn't using a real pump* | Expected between pumps, before setup and with the Pump Simulator. Pump insulin sends once a real pump is set up. Logged doses, carbs and glucose still work |
+| That note appeared although your pump is real, such as a Medtrum | Update Loop, then delete the Glooko service, choose **Delete and keep local history** and add it again. Loop sends its history again, and insulin it still holds from your reporting start is sent without duplicating what's already in Glooko |
 | **Pump: Waiting for a pump** after relaunch | Check the host integration's restored-device snapshot. Don't disguise the source by changing a manufacturer string |
 | Signed in, but zero entries | Check **Sending history from**, settling times and the *history loaded* rows in Diagnostics, and whether there is any eligible delivery |
 | Diagnostics: *Loop history loaded: No* | The host must finish both queries, including their empty final callbacks. See the host integration guide |

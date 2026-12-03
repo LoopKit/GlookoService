@@ -115,6 +115,51 @@ final class ServiceUploadTests: XCTestCase {
         try await eventually { OfflineGlooko.insulinRecords.first?["softDeleted"] as? Int == 1 }
     }
 
+    /// MedtrumKit names a maker and model but no serial. Loop can also store a snapshot with no pump while it starts,
+    /// which must not turn later delivery into insulin from no pump.
+    func testAPumpWithoutASerialSendsAlsoAfterASnapshotWithNoPump() async throws {
+        let service = try await signedIn(historyStart: start)
+        let medtrum = HKDevice(name: "Medtrum Nano", manufacturer: "Medtrum", model: "MD8201", hardwareVersion: nil,
+                               firmwareVersion: nil, softwareVersion: nil, localIdentifier: nil, udiDeviceIdentifier: nil)
+        var starting = completeSettings(date: start.addingTimeInterval(300))
+        starting.pumpDevice = nil
+        try await service.uploadSettingsData([completeSettings(insulinType: .novolog, pumpDevice: medtrum), starting])
+        try await service.uploadSettingsData([])
+        let bolus = DoseEntry(type: .bolus, startDate: start.addingTimeInterval(600), value: 2, unit: .units,
+                              deliveredUnits: 2, syncIdentifier: "after-launch")
+        try await service.uploadDoseData(created: [bolus], deleted: [])
+        try await service.uploadDoseData(created: [], deleted: [])
+        await service.uploadIfNeeded(force: true)
+        try await eventually { !OfflineGlooko.insulinRecords.isEmpty }
+        let row = try XCTUnwrap(OfflineGlooko.insulinRecords.first)
+        XCTAssertEqual(row["deviceDelivered"] as? Int, 1)
+        XCTAssertEqual(row["name"] as? String, "Bolus · Novolog via Loop")
+        XCTAssertNil(service.status.insulinWaiting)
+        XCTAssertEqual(service.summary.sourceName, "MD8201")
+    }
+
+    /// Adding the service again makes Loop send its settings again. A snapshot kept as no real pump is read afresh,
+    /// including one older than the latest kept.
+    func testASettingsSnapshotSentAgainIsReadAfresh() async throws {
+        let service = try await signedIn(historyStart: start)
+        func unrecognised(_ name: String) -> HKDevice {
+            HKDevice(name: name, manufacturer: nil, model: nil, hardwareVersion: nil, firmwareVersion: nil,
+                     softwareVersion: nil, localIdentifier: nil, udiDeviceIdentifier: nil)
+        }
+        let later = start.addingTimeInterval(1200)
+        try await service.uploadSettingsData([completeSettings(pumpDevice: unrecognised("first")),
+                                              completeSettings(date: later, pumpDevice: unrecognised("second"))])
+        try await service.uploadSettingsData([])
+        try await service.uploadSettingsData([completeSettings(insulinType: .novolog), completeSettings(date: later)])
+        try await service.uploadSettingsData([])
+        let between = DoseEntry(type: .bolus, startDate: start.addingTimeInterval(600), value: 2, unit: .units,
+                                deliveredUnits: 2, syncIdentifier: "between")
+        try await service.uploadDoseData(created: [between], deleted: [])
+        try await service.uploadDoseData(created: [], deleted: [])
+        await service.uploadIfNeeded(force: true)
+        try await eventually { OfflineGlooko.insulinRecords.count == 1 }
+    }
+
     /// The adapter must retain per-dose insulin and time settings fallbacks to delivery, not upload time.
     func testAnInsulinEntryGlookoRefusesDoesntStopTheRest() async throws {
         start = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970 / 3600) * 3600 - 10800)
